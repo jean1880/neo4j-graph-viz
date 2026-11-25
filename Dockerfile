@@ -22,11 +22,23 @@ ARG VITE_APP_TITLE
 RUN npm run build
 
 # --- 2. Build the Rust backend (pulls nuvek-web from its public git tag) ---
-FROM rust:1-slim-trixie AS backend
+# cargo-chef splits the build: dependencies compile in their own layer, keyed on the recipe
+# (manifests + Cargo.lock), so a source-only change reuses that layer from the build cache.
+FROM rust:1-slim-trixie AS chef
 WORKDIR /app
 # git + ca-certificates for the https cargo git dependency.
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
   && rm -rf /var/lib/apt/lists/*
+RUN cargo install cargo-chef --locked --version 0.1.78
+
+FROM chef AS planner
+COPY Cargo.toml Cargo.lock ./
+COPY src/ ./src/
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS backend
+COPY --from=planner /app/recipe.json recipe.json
+RUN cargo chef cook --release --locked --recipe-path recipe.json
 COPY Cargo.toml Cargo.lock ./
 COPY src/ ./src/
 # --locked: build exactly what Cargo.lock pins, and fail rather than silently resolving anew.
