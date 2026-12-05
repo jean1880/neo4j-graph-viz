@@ -6,8 +6,15 @@ the code, the code wins; fix this file.
 ## What this is
 
 A force-directed viewer for a Neo4j graph. A **Rust/axum backend** reads the graph over Bolt,
-**lays it out**, and serves it as `GET /api/graph`; a **Vue 3 SPA** renders it on the GPU with
-[deck.gl](https://deck.gl).
+**lays it out**, and serves it as `GET /api/graph`; a **Vue 3 component library** renders it on
+the GPU with [deck.gl](https://deck.gl).
+
+**There is no standalone web view.** The UI ships only inside the Nuvek Hub (`hub.nuvek.ca`,
+at `/apps/graph`), which imports the root package `neo4j-graph-viz-ui` (`package.json` exports
+`frontend/src/index.ts` and `graph-viewer.css`, consumed as a source library through a git
+dependency pinned to a commit) and calls this backend with its own Auth0 tokens. The backend
+serves no HTML or assets; unknown paths get a JSON 404. Do not reintroduce SPA serving, an
+`index.html`, a `main.ts`, or a launcher script.
 
 It exists because Neo4j Browser only draws query-result subgraphs and Bloom is Enterprise-only.
 This renders a persistent, searchable "map of everything": pan/zoom, hover to highlight a
@@ -31,6 +38,7 @@ a deliberate move *away* from the obvious design:
 | Path | What lives there |
 | --- | --- |
 | `src/main.rs` | Service wiring: config from env, Neo4j connect, router, in-memory cache, bind |
+| `src/lib.rs` | `build_router`: auth-gated `/api/*`, health routes, JSON 404 fallback |
 | `src/graph/` | Bolt fetch, the `{nodes, links}` transform, CSR adjacency, shaping, and the benchmark fixture |
 | `src/layout/` | Force layout: Fruchterman–Reingold, rayon-parallel, deterministic. `quadtree` for 2D, `octree` for 3D |
 | `src/search/` | Fuzzy + field-weighted scoring, then score-decay expansion over the graph |
@@ -38,8 +46,8 @@ a deliberate move *away* from the obvious design:
 | `frontend/src/composables/` | Singleton stores: `useGraph` (data/selection/hover), `useSearch`, `useViewMode` |
 | `frontend/src/graph/` | Render modules: `buffers`, `camera`, `labels`, `layers`, `simulation`, `state` |
 | `frontend/src/components/` | `GraphCanvas` (deck.gl host), `HudPanel`, `TypeLegend`, `NodeDetail` |
-| `Dockerfile` | 3-stage build: SPA (node) → binary (rust) → slim runtime serving both |
-| `view.sh` | Local dev entry point (builds both, binds loopback, opens a browser) |
+| `frontend/src/index.ts` | Library entry (`GraphViewer`, `configureGraphApi`) consumed by the Hub |
+| `Dockerfile` | Rust build → slim runtime serving the API only |
 
 ## Configuration — all runtime, none compiled in
 
@@ -70,15 +78,15 @@ Nothing about the target schema is compiled in:
 
 The queries use `elementId()`, so **Neo4j 5+** is required; on 4.x that function does not exist.
 
-Frontend build-time: `VITE_APP_TITLE` (tab + HUD heading), `VITE_DEFAULT_VIEW_MODE` (`2`/`3`),
-`VITE_API_TARGET` (dev proxy).
+Frontend build-time (read by the library at the host app's build): `VITE_APP_TITLE` (HUD
+heading) and `VITE_DEFAULT_VIEW_MODE` (`2`/`3`).
 
 ## Build, run, test
 
 ```bash
 cp .env.example .env         # then fill in NEO4J_HOST / NEO4J_PASSWORD
-./view.sh                    # build both, serve on 127.0.0.1:8901, open a browser
-make gate                    # fmt + clippy -D warnings + cargo test + SPA build + typecheck
+cargo run --release          # API on BIND:PORT (default per .env / main.rs)
+make gate                    # fmt + clippy -D warnings + cargo test + frontend typecheck
 make verify                  # build image, run it, smoke-test it, tear down
 make verify-published        # same, against the image CI actually published
 make smoke URL=https://…     # smoke-test a deployed instance
@@ -133,9 +141,8 @@ Run the image with the environment injected by your orchestrator. The container 
 - **Nothing schema-specific gets hardcoded.** New labels auto-assign a hashed hue
   (`frontend/src/color.ts`) and the legend picks them up. Adding a label should never require a
   code change — only the id/name/degree contract in `graph.rs` justifies one.
-- **Nothing deployment-specific gets hardcoded either.** Vite's `base` is `'./'` and the API is
-  resolved against `document.baseURI` (`useGraph.ts`), so one image runs at the site root or
-  under any proxy prefix. A root-absolute `/api/graph` or `/assets/…` breaks every path-prefixed
+- **Nothing deployment-specific gets hardcoded either.** The host app sets the API base through
+  `configureGraphApi`; a root-absolute `/api/graph` in the library breaks every path-prefixed
   deployment — don't reintroduce one.
 - **Builder and runtime images stay on the same Debian release.** A binary linked against a
   newer glibc than the runtime fails when the *container starts*, not when the image builds, so
@@ -151,10 +158,9 @@ Run the image with the environment injected by your orchestrator. The container 
 
 Two libraries are consumed by git tag from public repos (no registry, no auth):
 
-- **`nuvek-web`** (`Cargo.toml`) — axum SPA-serving, config, telemetry, and health scaffold.
-  Provides `config::required_env` / `env_or`, `serve::attach_spa`, `health::routes` (`/healthz`).
+- **`nuvek-web`** (`Cargo.toml`) — axum config, telemetry, and health scaffold.
+  Provides `config::required_env` / `env_or` and `health::routes` (`/healthz`).
 - **`@nuvek/ui`** (`frontend/package.json`) — CSS design tokens + Vue components. All styling
   derives from its tokens; prefer a token over a hardcoded colour or spacing value.
 
-Both need `git` present in the build image — that's why the Dockerfile installs it in the node
-and rust stages. Changing either dependency's tag is a deliberate, reviewable one-line diff.
+Both need `git` present in the build; the Dockerfile installs it in the rust stage. Changing either dependency's tag is a deliberate, reviewable one-line diff.

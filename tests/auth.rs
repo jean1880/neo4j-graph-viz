@@ -10,7 +10,7 @@ use neo4j_graph_viz::graph::FetchOptions;
 use neo4j_graph_viz::layout::LayoutOptions;
 use neo4j_graph_viz::search::SearchOptions;
 use neo4j_graph_viz::state::{AppState, Source};
-use nuvek_auth::{csp, AuthConfig, Authenticator};
+use nuvek_auth::{AuthConfig, Authenticator};
 use tokio::sync::RwLock;
 use tower::ServiceExt;
 
@@ -58,7 +58,7 @@ fn deny_labels_default_blocks_secret_and_memory() {
 #[tokio::test]
 async fn graph_routes_require_auth_while_health_readyz_and_config_are_public() {
     let auth = token_auth();
-    let app = build_router(test_state(), &auth, None, false).expect("router");
+    let app = build_router(test_state(), &auth, false);
 
     for public in ["/healthz", "/readyz", "/api/auth/config"] {
         let resp = app
@@ -116,30 +116,31 @@ async fn graph_routes_require_auth_while_health_readyz_and_config_are_public() {
 }
 
 #[tokio::test]
-async fn spa_fallback_sets_csp_and_no_cache() {
-    let dir = std::env::temp_dir().join(format!("ngv-spa-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("index.html"), "<html><body>ok</body></html>").unwrap();
-
+async fn root_serves_no_html_shell() {
     let auth = token_auth();
-    let app = build_router(test_state(), &auth, Some(dir.clone()), false).expect("router");
-    let resp = app
-        .oneshot(Request::get("/").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(
-        resp.headers()
-            .get(header::CONTENT_SECURITY_POLICY)
-            .and_then(|v| v.to_str().ok()),
-        Some(csp::spa_policy(auth.issuer()).as_str()),
-    );
-    assert_eq!(
-        resp.headers()
-            .get(header::CACHE_CONTROL)
-            .and_then(|v| v.to_str().ok()),
-        Some("no-cache, no-store, must-revalidate"),
-    );
+    let app = build_router(test_state(), &auth, false);
 
-    let _ = std::fs::remove_dir_all(&dir);
+    for path in ["/", "/index.html", "/assets/index.js", "/some/page"] {
+        let resp = app
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "anonymous {path}");
+        let content_type = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            !content_type.starts_with("text/html"),
+            "{path} returned {content_type}"
+        );
+        assert!(
+            resp.headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .is_none(),
+            "{path} carries a shell CSP"
+        );
+    }
 }

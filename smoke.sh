@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Smoke-test a running instance. Works against anything that serves the app — a local
+# Smoke-test a running instance. Works against anything that serves the API — a local
 # container, a dev server, or a deployed URL behind a proxy:
 #
 #   ./smoke.sh                        # defaults to http://127.0.0.1:8902
@@ -31,25 +31,7 @@ else
   bad "/healthz did not respond 200"
 fi
 
-# --- 2. SPA + assets ------------------------------------------------------------------------
-index="$(curl -fsS "${BASE}/" 2>/dev/null || true)"
-if grep -q '<div id="app">' <<<"$index"; then
-  ok "SPA index.html served"
-else
-  bad "SPA index.html not served"
-fi
-
-# Assets are referenced relatively, so resolve them against the base we were given — this is
-# exactly what breaks first on a path-prefixed deployment.
-asset="$(grep -oE 'assets/index-[A-Za-z0-9_-]+\.js' <<<"$index" | head -1 || true)"
-if [[ -n "$asset" ]] &&
-   [[ "$(curl -fsS -o /dev/null -w '%{http_code}' "${BASE}/${asset}" 2>/dev/null)" == "200" ]]; then
-  ok "JS bundle resolves (${asset})"
-else
-  bad "JS bundle did not resolve${asset:+ (${asset})}"
-fi
-
-# --- 3. API ---------------------------------------------------------------------------------
+# --- 2. API ---------------------------------------------------------------------------------
 body="$(curl -fsS "${BASE}/api/graph" 2>/dev/null || true)"
 if [[ -n "$body" ]]; then
   ok "/api/graph responds"
@@ -57,7 +39,7 @@ else
   bad "/api/graph returned nothing"
 fi
 
-# --- 3b. node detail ------------------------------------------------------------------------
+# --- 2b. node detail ------------------------------------------------------------------------
 # Properties are served per node rather than in the graph payload, so the detail panel is only
 # as good as this route. Check a real id resolves and that an unknown one 404s rather than
 # 200-ing with an empty body — a detail endpoint that always succeeds is worse than none.
@@ -90,7 +72,7 @@ print(n[0]["id"] if n else "")
   fi
 fi
 
-# --- 4. compression -------------------------------------------------------------------------
+# --- 3. compression -------------------------------------------------------------------------
 enc="$(curl -fsS -o /dev/null -D- -H 'Accept-Encoding: gzip, br' "${BASE}/api/graph" 2>/dev/null |
        tr -d '\r' | awk -F': ' 'tolower($1)=="content-encoding"{print $2}')"
 if [[ -n "$enc" ]]; then
@@ -99,13 +81,13 @@ if [[ -n "$enc" ]]; then
   ok "compressed (${enc})"
   note "$(printf '%s bytes -> %s bytes' "$raw" "$comp")"
 else
-  # Compression is a deliberate config choice, not a defect: it is a clear win behind the Nginx
-  # vhost and a pessimization over loopback, where view.sh turns it off. Warn, never fail.
+  # Compression is a deliberate config choice, not a defect: it is a clear win behind a proxy
+  # and a pessimization over loopback, where GRAPH_COMPRESSION=0 turns it off. Warn, never fail.
   huh "no content-encoding negotiated"
-  note "expected behind a proxy; over loopback view.sh sets GRAPH_COMPRESSION=0"
+  note "expected behind a proxy; over loopback set GRAPH_COMPRESSION=0"
 fi
 
-# --- 5. payload sanity ----------------------------------------------------------------------
+# --- 4. payload sanity ----------------------------------------------------------------------
 # Catches the failure mode that a 200 hides: a well-formed response describing a useless graph
 # (no nodes, or every node collapsed onto a wrapper label because config is missing).
 if [[ -n "$body" ]]; then

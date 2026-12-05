@@ -14,8 +14,14 @@ shape) and Bloom (Enterprise-only). Point it at a database and it renders every 
 relationship at once.
 
 A **Rust/axum backend** reads the graph over Bolt, lays it out, and serves it as
-`GET /api/graph`; a **Vue 3 SPA** renders it on the GPU with [deck.gl](https://deck.gl).
-The browser only ever receives that JSON — never a Bolt endpoint, never a credential.
+`GET /api/graph`; a **Vue 3 component library** renders it on the GPU with
+[deck.gl](https://deck.gl). The browser only ever receives that JSON — never a Bolt endpoint,
+never a credential.
+
+There is no standalone web view. The UI ships only inside the Nuvek Hub, at `/apps/graph`,
+which imports this repo's root package (`neo4j-graph-viz-ui`, entry `frontend/src/index.ts`
+plus `style.css`) and calls this API with its own tokens. This service serves the API and
+health routes only; any other path answers a JSON 404.
 
 The force layout runs on the **server**, not in the browser: natively, across every core, once
 per cache fill rather than on every page load in every tab — Fruchterman–Reingold over a
@@ -41,10 +47,10 @@ shows one node at a time.
 
 ```bash
 cp .env.example .env    # fill in NEO4J_HOST and NEO4J_PASSWORD
-./view.sh               # builds both halves, serves http://localhost:8901, opens a browser
+cargo run --release     # serves the API on BIND:PORT; see .env.example for auth settings
 ```
 
-Requires Rust (stable), Node 22+, and `git` on `PATH`.
+Requires Rust (stable) and `git` on `PATH`; Node 22+ for the frontend typecheck.
 
 ## Controls
 
@@ -120,34 +126,28 @@ docker run --rm --env-file .env -e BIND=0.0.0.0 -e PORT=8080 \
   -p 127.0.0.1:8902:8080 neo4j-graph-viz
 ```
 
-The image bakes only application code, runs as an unprivileged user (`uid 10001`), and serves
-both halves compressed. CI publishes to GHCR on push to the default branch.
+The image bakes only application code and runs as an unprivileged user (`uid 10001`). CI publishes to GHCR on push to the default branch.
 
 ### Behind a reverse proxy
 
-Asset paths are relative and the API is resolved against the document, so the **same image**
-works at the site root or under any prefix — no rebuild, no base-path env var:
-
-```nginx
-location /tools/graph/ {
-    proxy_pass http://graph-viz:8080/;   # trailing slash strips the prefix
-}
-```
+The API is mounted by the host app (the Hub reaches it at `/apps/graph/`); the same image
+works at the site root or under any prefix that the proxy strips.
 
 ## Development
 
 `make help` lists everything. The common flow:
 
 ```bash
-make gate               # fmt + clippy -D warnings + test + SPA build/typecheck (what CI runs)
+make gate               # fmt + clippy -D warnings + test + frontend typecheck (what CI runs)
 make verify             # build the image, run it, smoke-test it, tear down
 make verify-published   # same, but against the image CI actually published
 make smoke URL=https://graph.example.com   # smoke-test any deployed instance
 ```
 
-`smoke.sh` is read-only and standalone — it checks health, that the SPA and its bundle resolve
-(the first thing a path-prefixed deployment breaks), that responses are compressed, and that
-the payload describes a usable graph rather than an empty or mislabelled one. Use it as a
+`smoke.sh` is read-only and standalone — it checks health, the graph and node-detail API,
+that responses are compressed, and that the payload describes a usable graph rather than an
+empty or mislabelled one. It calls the API unauthenticated, so run it against an instance with
+auth mode `off`. Use it as a
 post-deploy gate.
 
 Config comes from `ENV_FILE` (default `.env`); only the app's own keys are forwarded into the

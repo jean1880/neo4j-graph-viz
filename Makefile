@@ -16,7 +16,7 @@ PUSH_IMAGE  ?= $(REGISTRY)/$(IMAGE)
 # The CI-built image, used by pull / run-published.
 PUBLISHED   ?= $(PUSH_IMAGE):latest
 ENV_FILE    ?= .env
-# Host port for container runs (native view.sh uses 8901).
+# Host port for container runs.
 DOCKER_PORT ?= 8902
 URL         ?= http://127.0.0.1:$(DOCKER_PORT)
 
@@ -46,20 +46,16 @@ help:
 
 # --- develop --------------------------------------------------------------------------------
 
-## local: build the SPA + Rust backend and serve on 127.0.0.1:8901 (opens a browser)
-local:
-	./view.sh
-
-## gate: cargo fmt/clippy/test + frontend build/typecheck — what CI runs
+## gate: cargo fmt/clippy/test + frontend typecheck — what CI runs
 gate:
 	cargo fmt --check
 	cargo clippy --all-targets -- -D warnings
 	cargo test
-	cd frontend && npm ci && npm run build && npm run typecheck
+	cd frontend && npm ci && npm run typecheck
 
 ## lint: shellcheck the shell entry points
 lint:
-	shellcheck view.sh smoke.sh release.sh
+	shellcheck smoke.sh release.sh
 
 # --- release --------------------------------------------------------------------------------
 
@@ -77,10 +73,8 @@ BENCH_NODES ?= 25000
 BENCH_EDGES ?= 3
 BENCH_PORT  ?= 8901
 bench:
-	cd frontend && npm run build
 	cargo build --release
-	@echo "Serving a $(BENCH_NODES)-node synthetic graph on http://127.0.0.1:$(BENCH_PORT)/"
-	@echo "Load timings are logged to the browser console as '[graph] load'."
+	@echo "Serving a $(BENCH_NODES)-node synthetic graph API on http://127.0.0.1:$(BENCH_PORT)/"
 	GRAPH_FIXTURE_NODES=$(BENCH_NODES) GRAPH_FIXTURE_EDGES=$(BENCH_EDGES) \
 	GRAPH_COMPRESSION=0 BIND=127.0.0.1 PORT=$(BENCH_PORT) \
 	./target/release/neo4j-graph-viz
@@ -159,5 +153,5 @@ push:
 clean: stop
 	-docker rmi $(IMAGE)
 
-.PHONY: help local gate lint build run up login pull run-published wait smoke verify \
+.PHONY: help gate lint build run up login pull run-published wait smoke verify \
         verify-published logs stop push clean

@@ -9,48 +9,30 @@ pub mod search;
 pub mod state;
 pub mod util;
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
 use axum::{
     extract::State,
-    http::{header, HeaderMap, HeaderValue, StatusCode, Uri},
-    response::{Html, IntoResponse, Response},
+    http::{HeaderMap, StatusCode, Uri},
+    response::{IntoResponse, Response},
     routing::get,
     Extension, Json, Router,
 };
 use neo4rs::query;
-use nuvek_auth::{csp, Authenticator};
-use nuvek_web::{health, serve};
+use nuvek_auth::Authenticator;
+use nuvek_web::health;
 use serde_json::json;
 use tower_http::compression::CompressionLayer;
-use tower_http::services::ServeDir;
 
 use crate::state::{AppState, Source};
 
 /// Env prefix for `nuvek-auth` configuration (`NEO4J_VIZ_AUTH_MODE`, etc.).
 pub const AUTH_ENV_PREFIX: &str = "NEO4J_VIZ_";
 
-#[derive(Clone)]
-struct SpaShell {
-    index_path: PathBuf,
-    csp: HeaderValue,
-    auth: Authenticator,
-}
-
-/// Builds the HTTP router with `nuvek-auth` gating all graph API routes and serving the SPA
-/// with a strict Content-Security-Policy.
-pub fn build_router(
-    state: Arc<AppState>,
-    auth: &Authenticator,
-    dist_dir: Option<PathBuf>,
-    compression: bool,
-) -> Result<Router> {
-    let csp_header = HeaderValue::from_str(&csp::spa_policy(auth.issuer()))
-        .context("invalid Content-Security-Policy header")?;
-
+/// Builds the HTTP router: `nuvek-auth` gates the graph API routes. The UI is not served
+/// from here; it ships inside the host app that embeds this API.
+pub fn build_router(state: Arc<AppState>, auth: &Authenticator, compression: bool) -> Router {
     let protected = Router::new()
         .route("/api/graph", get(api::handler_graph))
         .route("/api/node/{id}", get(api::handler_node))
@@ -58,30 +40,18 @@ pub fn build_router(
         .layer(Extension(Arc::clone(&state)))
         .layer(auth.require_user());
 
-    let assets = match dist_dir {
-        Some(dir) => serve::SpaAssets::new(dir),
-        None => serve::SpaAssets::detect(&["/app/dist", "frontend/dist"]),
-    };
-
-    let shell = Arc::new(SpaShell {
-        index_path: assets.index_path,
-        csp: csp_header,
-        auth: auth.clone(),
-    });
-
     let mut app = Router::new()
         .merge(health::routes())
         .route("/readyz", get(readyz).with_state(state))
         .merge(nuvek_auth::routes(auth.clone()))
         .merge(protected)
-        .nest_service("/assets", ServeDir::new(assets.dist_dir.join("assets")))
-        .fallback(spa_fallback)
-        .layer(Extension(shell));
+        .fallback(not_found)
+        .layer(Extension(auth.clone()));
 
     if compression {
         app = app.layer(CompressionLayer::new());
     }
-    Ok(app)
+    app
 }
 
 async fn readyz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -106,14 +76,16 @@ async fn readyz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     }
 }
 
-async fn spa_fallback(
-    Extension(shell): Extension<Arc<SpaShell>>,
+/// Unknown paths: `/api` routes answer 401 to anonymous callers (so their existence is not
+/// revealed) and a JSON 404 once signed in; everything else is a JSON 404.
+async fn not_found(
+    Extension(auth): Extension<Authenticator>,
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
     let path = uri.path();
     if path == "/api" || path.starts_with("/api/") {
-        if let Err(e) = shell.auth.authenticate(&headers).await {
+        if let Err(e) = auth.authenticate(&headers).await {
             return e.into_response();
         }
         return (
@@ -122,16 +94,9 @@ async fn spa_fallback(
         )
             .into_response();
     }
-
-    let mut resp = match tokio::fs::read_to_string(&shell.index_path).await {
-        Ok(html) => Html(html).into_response(),
-        Err(_) => (StatusCode::NOT_FOUND, "frontend not built").into_response(),
-    };
-    resp.headers_mut()
-        .insert(header::CONTENT_SECURITY_POLICY, shell.csp.clone());
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-cache, no-store, must-revalidate"),
-    );
-    resp
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": "NOT_FOUND", "message": "not found" })),
+    )
+        .into_response()
 }

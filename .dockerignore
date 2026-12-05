@@ -13,7 +13,5 @@ README.md
 AGENTS.md
 CLAUDE.md
 Makefile
-view.sh
 target/
 frontend/node_modules/
-frontend/dist/

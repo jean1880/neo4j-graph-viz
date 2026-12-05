@@ -58,7 +58,7 @@ async fn main() -> Result<()> {
         tracing::info!("response compression disabled (GRAPH_COMPRESSION=0)");
     }
 
-    let app = build_router(state, &auth, None, compression)?;
+    let app = build_router(state, &auth, compression);
 
     let addr = format!("{bind}:{port}");
     tracing::info!("neo4j-graph-viz listening on http://{addr}");

@@ -1,6 +1,6 @@
 name: build-image
 
-# Gate (fmt/clippy/test + SPA build/typecheck), then build and publish the image.
+# Gate (fmt/clippy/test + frontend typecheck), then build and publish the image.
 #
 # Publishes to GHCR always, and additionally to Docker Hub only when the DOCKER_HUB_USERNAME
 # secret is set — so forks and clones without those secrets still build green.
@@ -19,7 +19,7 @@ permissions:
   contents: read
 
 jobs:
-  # Quality gate — fmt/clippy/test the Rust backend + build/typecheck the SPA before publishing.
+  # Quality gate — fmt/clippy/test the Rust backend + typecheck the frontend library before publishing.
   check:
     runs-on: ubuntu-latest
     steps:
@@ -36,11 +36,10 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - name: Frontend build + typecheck
+      - name: Frontend typecheck
         run: |
           cd frontend
           npm ci
-          npm run build
           npm run typecheck
 
   build:

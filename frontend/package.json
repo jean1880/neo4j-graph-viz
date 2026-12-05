@@ -3,10 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "vite build",
-    "typecheck": "vue-tsc --noEmit",
-    "preview": "vite preview"
+    "typecheck": "vue-tsc --noEmit"
   },
   "exports": {
     ".": "./src/index.ts",
@@ -23,10 +20,7 @@
     "vue": "^3.5.43"
   },
   "devDependencies": {
-    "@tailwindcss/vite": "^4.3.3",
-    "@vitejs/plugin-vue": "^6.0.9",
     "@webgpu/types": "^0.1.74",
-    "tailwindcss": "^4.3.3",
     "typescript": "~5.9.3",
     "vite": "^8.3.0",
     "vue-tsc": "^3.3.11"
