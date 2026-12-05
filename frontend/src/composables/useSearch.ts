@@ -1,5 +1,5 @@
 import { computed, ref } from 'vue'
-import { apiUrl } from '../api'
+import { apiFetch } from '../api'
 import type { SearchResponse } from '../types'
 
 /**
@@ -52,8 +52,9 @@ async function runSearch(q: string) {
   searching.value = true
   searchError.value = null
   try {
-    const res = await fetch(
-      apiUrl('api/search', { q: term, breadth: String(breadth.value) }),
+    const res = await apiFetch(
+      'api/search',
+      { q: term, breadth: String(breadth.value) },
       { signal: ctrl.signal },
     )
     if (!res.ok) throw new Error(`HTTP ${res.status}`)

@@ -10,6 +10,8 @@ use nuvek_web::config;
 /// Property keys dropped from the payload by default: vector embeddings, which are large,
 /// unreadable, and would dominate the response. Extend via `GRAPH_SKIP_PROPS`.
 const DEFAULT_SKIP_PROPS: &str = "embedding,vector";
+/// Node labels withheld by default so secrets and raw memory dumps are never exposed.
+const DEFAULT_DENY_LABELS: &str = "Secret,Memory";
 /// Caps exist because this viewer renders the *whole* graph. A force simulation stops being
 /// usable long before a real database stops being able to return rows, so the honest failure
 /// is a truncated graph with a warning, not a hung request.
@@ -33,6 +35,8 @@ pub struct FetchOptions {
     pub name_keys: Vec<String>,
     /// Only fetch nodes carrying one of these labels. Empty = every label.
     pub node_labels: Vec<String>,
+    /// Never fetch nodes carrying any of these labels. Defaults to `Secret,Memory`.
+    pub deny_labels: Vec<String>,
     /// Only fetch relationships of these types. Empty = every type.
     pub rel_types: Vec<String>,
     pub max_nodes: i64,
@@ -61,6 +65,7 @@ impl FetchOptions {
             skip_props: csv(&config::env_or("GRAPH_SKIP_PROPS", DEFAULT_SKIP_PROPS)),
             name_keys: csv(&config::env_or("GRAPH_NAME_KEYS", DEFAULT_NAME_KEYS)),
             node_labels: csv(&config::env_or("GRAPH_NODE_LABELS", "")),
+            deny_labels: csv(&config::env_or("GRAPH_DENY_LABELS", DEFAULT_DENY_LABELS)),
             rel_types: csv(&config::env_or("GRAPH_REL_TYPES", "")),
             max_nodes: num("GRAPH_MAX_NODES", DEFAULT_MAX_NODES)?,
             max_rels: num("GRAPH_MAX_RELS", DEFAULT_MAX_RELS)?,
@@ -76,6 +81,7 @@ impl Default for FetchOptions {
             skip_props: csv(DEFAULT_SKIP_PROPS),
             name_keys: csv(DEFAULT_NAME_KEYS),
             node_labels: Vec::new(),
+            deny_labels: csv(DEFAULT_DENY_LABELS),
             rel_types: Vec::new(),
             max_nodes: 30_000,
             max_rels: 60_000,

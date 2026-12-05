@@ -1,74 +1,9 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
-import GraphCanvas from './components/GraphCanvas.vue'
-import HudPanel from './components/HudPanel.vue'
-import NodeDetail from './components/NodeDetail.vue'
-import ViewModeToggle from './components/ViewModeToggle.vue'
-import { useGraph } from './composables/useGraph'
-
-// The tooltip reads the shared hover state rather than keeping its own copy — one owner for
-// "what is hovered" means the tooltip can never disagree with the canvas highlight.
-const { load, clearSelection, hoveredNode } = useGraph()
-
-const tipX = ref(0)
-const tipY = ref(0)
-
-/**
- * Tooltip position, coalesced to one update per frame.
- *
- * A pointer emits moves faster than the display refreshes — on a 1000 Hz mouse, several times
- * faster. Writing the refs per event queued a Vue update and an inline-style write for positions
- * that were overwritten before anything was painted. The handler now only records the newest
- * coordinates; the frame publishes them.
- */
-let pointerX = 0
-let pointerY = 0
-let tipFrame = 0
-
-function publishTip() {
-  tipFrame = 0
-  tipX.value = pointerX + 14
-  tipY.value = pointerY + 14
-}
-
-function onMouseMove(e: MouseEvent) {
-  pointerX = e.clientX
-  pointerY = e.clientY
-  if (!tipFrame) tipFrame = requestAnimationFrame(publishTip)
-}
-
-function onKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape') clearSelection()
-}
-
-onMounted(() => {
-  void load()
-  window.addEventListener('mousemove', onMouseMove)
-  window.addEventListener('keydown', onKeydown)
-})
-onBeforeUnmount(() => {
-  if (tipFrame) cancelAnimationFrame(tipFrame)
-  window.removeEventListener('mousemove', onMouseMove)
-  window.removeEventListener('keydown', onKeydown)
-})
+import GraphViewer from './components/GraphViewer.vue'
 </script>
 
 <template>
-  <GraphCanvas />
-  <HudPanel />
-  <ViewModeToggle />
-  <NodeDetail />
-
-  <div
-    v-if="hoveredNode"
-    class="pointer-events-none fixed z-20 max-w-65 rounded-sm border border-border-strong bg-bg-code px-2.25 py-1.25 text-sm text-fg"
-    :style="{ left: `${tipX}px`, top: `${tipY}px` }"
-  >
-    <b>{{ hoveredNode.name }}</b
-    ><br /><span class="text-fg-muted">{{ hoveredNode.label }} · deg {{ hoveredNode.deg }}</span>
-  </div>
-
-  <div class="fixed right-4 bottom-3 z-10 text-sm text-fg-dim">
-    scroll = zoom · drag = pan · click = pin · right-click = fit · esc = clear
+  <div class="h-screen w-screen overflow-hidden">
+    <GraphViewer />
   </div>
 </template>

@@ -1,0 +1,21 @@
+{
+  "name": "neo4j-graph-viz-ui",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./frontend/src/index.ts",
+    "./style.css": "./frontend/src/graph-viewer.css"
+  },
+  "dependencies": {
+    "@deck.gl/core": "~9.3.11",
+    "@deck.gl/layers": "~9.3.11",
+    "@deck.gl/mesh-layers": "~9.3.11",
+    "@luma.gl/engine": "~9.3.6",
+    "d3-force-3d": "^3.0.6"
+  },
+  "peerDependencies": {
+    "@nuvek/ui": ">=1.0.0",
+    "reka-ui": "^2.10.5",
+    "vue": "^3.5.0"
+  }
+}

@@ -1,5 +1,5 @@
 import { computed, markRaw, ref, shallowRef, watch } from 'vue'
-import { apiUrl } from '../api'
+import { apiFetch } from '../api'
 import { searchVisible } from './useSearch'
 import { dimensions } from './useViewMode'
 import type {
@@ -208,7 +208,7 @@ export function useGraph() {
       // computation, not a projection — so the mode is part of the request.
       const params: Record<string, string> = { dims: String(dimensions.value) }
       if (opts.refresh) params.refresh = '1'
-      const res = await fetch(apiUrl('api/graph', params))
+      const res = await apiFetch('api/graph', params)
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const text = await res.text()
       const t1 = performance.now()

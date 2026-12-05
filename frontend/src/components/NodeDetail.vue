@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { apiUrl } from '../api'
+import { apiFetch } from '../api'
 import { useGraph } from '../composables/useGraph'
 import { colorFor } from '../color'
 import type { GraphNode, NodeDetailData } from '../types'
@@ -42,7 +42,7 @@ async function loadDetail(id: string | null) {
   inFlight = ctrl
   detailLoading.value = true
   try {
-    const res = await fetch(apiUrl(`api/node/${encodeURIComponent(id)}`), {
+    const res = await apiFetch(`api/node/${encodeURIComponent(id)}`, undefined, {
       signal: ctrl.signal,
     })
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
@@ -87,7 +87,7 @@ const skeletonRow = 'h-2.75 rounded-xs bg-fg/8 motion-safe:animate-skeleton'
        300px of content. -->
   <div
     v-if="selectedNode"
-    class="graph-panel right-4 bottom-4 z-10 max-h-[62vh] w-[334px] overflow-y-auto px-4 py-3 [scrollbar-gutter:stable]"
+    class="graph-panel right-4 bottom-4 z-10 max-h-[62%] w-[334px] overflow-y-auto px-4 py-3 [scrollbar-gutter:stable]"
   >
     <div class="mb-1 flex items-start gap-2">
       <span

@@ -41,7 +41,7 @@ const onToggle = (e: Event) => {
     <!-- The list scrolls inside the HUD rather than growing the panel off-screen. Filtering types
          changes its length constantly; the reserved gutter keeps rows from shifting sideways as
          the scrollbar comes and goes. -->
-    <div class="mt-2 max-h-[min(46vh,340px)] overflow-y-auto [scrollbar-gutter:stable]">
+    <div class="mt-2 max-h-[min(46%,340px)] overflow-y-auto [scrollbar-gutter:stable]">
       <button
         v-for="[label, ct] in counts"
         :key="label"

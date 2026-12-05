@@ -50,7 +50,7 @@ const pill = 'rounded-full border border-border-strong px-1.25 text-xs'
   <!-- Never wider than the viewport allows — on a phone a fixed width would sit under the
        legend and overlap the detail panel. 264px is the border-box width: 230px of content. -->
   <div
-    class="graph-panel top-4 left-4 z-10 px-4 py-3 max-h-[calc(100dvh-2rem)] w-[min(264px,calc(100vw-2rem))] overflow-y-auto"
+    class="graph-panel top-4 left-4 z-10 px-4 py-3 max-h-[calc(100%-2rem)] w-[min(264px,calc(100%-2rem))] overflow-y-auto"
   >
     <h1 class="mb-0.5 text-lg font-[650] tracking-[0.2px]">{{ title }}</h1>
     <div class="mb-3 flex items-center gap-2 text-sm text-fg-muted">

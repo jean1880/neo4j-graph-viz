@@ -30,10 +30,17 @@ pub async fn fetch(graph: &Graph, opts: &FetchOptions) -> Result<GraphData> {
 
     // Label / type allow-lists are operator config, so they are passed as parameters rather
     // than spliced into the Cypher — the query text stays fixed and plan-cacheable.
-    let node_filter = if opts.node_labels.is_empty() {
-        ""
+    let mut predicates = Vec::new();
+    if !opts.node_labels.is_empty() {
+        predicates.push("any(l IN labels(n) WHERE l IN $labels)");
+    }
+    if !opts.deny_labels.is_empty() {
+        predicates.push("NOT any(l IN labels(n) WHERE l IN $deny_labels)");
+    }
+    let node_filter = if predicates.is_empty() {
+        String::new()
     } else {
-        "WHERE any(l IN labels(n) WHERE l IN $labels) "
+        format!("WHERE {} ", predicates.join(" AND "))
     };
     let node_cypher = format!(
         "MATCH (n) {node_filter}RETURN elementId(n) AS id, labels(n) AS labels, \
@@ -43,6 +50,7 @@ pub async fn fetch(graph: &Graph, opts: &FetchOptions) -> Result<GraphData> {
         .execute(
             query(&node_cypher)
                 .param("labels", opts.node_labels.clone())
+                .param("deny_labels", opts.deny_labels.clone())
                 .param("limit", opts.max_nodes),
         )
         .await

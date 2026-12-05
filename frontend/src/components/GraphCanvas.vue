@@ -766,7 +766,7 @@ onBeforeUnmount(() => {
 <template>
   <div
     ref="el"
-    class="fixed inset-0 bg-bg"
+    class="absolute inset-0 bg-bg"
     role="img"
     aria-label="Interactive force-directed graph of the Neo4j nodes"
   ></div>
@@ -776,7 +776,7 @@ onBeforeUnmount(() => {
   <!-- The overlay must never intercept a pan or a zoom — only the labels themselves are live.
        Each label is positioned by the inline translate3d; the classes centre it on the node
        (translate is its own property, so it composes with that transform) and lift it clear. -->
-  <div class="pointer-events-none fixed inset-0 z-5 overflow-hidden" aria-hidden="true">
+  <div class="pointer-events-none absolute inset-0 z-5 overflow-hidden" aria-hidden="true">
     <button
       v-for="l in screenLabels"
       :key="l.id"

@@ -8,12 +8,16 @@
     "typecheck": "vue-tsc --noEmit",
     "preview": "vite preview"
   },
+  "exports": {
+    ".": "./src/index.ts",
+    "./style.css": "./src/graph-viewer.css"
+  },
   "dependencies": {
     "@deck.gl/core": "~9.3.11",
     "@deck.gl/layers": "~9.3.11",
     "@deck.gl/mesh-layers": "~9.3.11",
     "@luma.gl/engine": "~9.3.6",
-    "@nuvek/ui": "github:jean1880/nuvek-ui#v1.0.0",
+    "@nuvek/ui": "github:jean1880/nuvek-ui#v1.4.0",
     "d3-force-3d": "^3.0.6",
     "reka-ui": "^2.10.5",
     "vue": "^3.5.43"

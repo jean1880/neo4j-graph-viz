@@ -1,0 +1,58 @@
+/* Scoped styles for <GraphViewer /> when embedded in a host Tailwind v4 + @nuvek/ui app. */
+@source "./";
+
+@theme {
+  --animate-skeleton: skeleton 1.2s ease-in-out infinite;
+  @keyframes skeleton {
+    50% { opacity: 0.45; }
+  }
+}
+
+.graph-viewer {
+  interpolate-size: allow-keywords;
+  --scrollbar-thumb: color-mix(in srgb, var(--color-fg) 20%, transparent);
+  --scrollbar-thumb-active: color-mix(in srgb, var(--color-fg) 40%, transparent);
+  --scrollbar-track: transparent;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+@supports not (scrollbar-color: auto) {
+  .graph-viewer ::-webkit-scrollbar {
+    inline-size: 10px;
+    block-size: 10px;
+  }
+  .graph-viewer ::-webkit-scrollbar-track,
+  .graph-viewer ::-webkit-scrollbar-corner {
+    background: var(--scrollbar-track);
+  }
+  .graph-viewer ::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 9999px;
+    border: 3px solid transparent;
+    background-clip: padding-box;
+  }
+  .graph-viewer ::-webkit-scrollbar-thumb:hover {
+    background: var(--scrollbar-thumb-active);
+    background-clip: padding-box;
+  }
+}
+
+@media (forced-colors: active) {
+  .graph-viewer {
+    scrollbar-color: auto;
+  }
+}
+
+@utility graph-panel {
+  position: absolute;
+  background: var(--color-glass);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-lg);
+  backdrop-filter: blur(8px);
+  box-shadow: var(--shadow-xl);
+  &:hover,
+  &:focus-within {
+    scrollbar-color: var(--scrollbar-thumb-active) var(--scrollbar-track);
+  }
+}

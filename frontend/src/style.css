@@ -1,34 +1,7 @@
-/* Tailwind + the shared nuvek theme. Components style themselves with utilities; this file only
-   holds what is genuinely global to the viewer. */
+/* Standalone entrypoint stylesheet: Tailwind + shared nuvek theme + scoped viewer styles. */
 @import "tailwindcss";
 @import "@nuvek/ui/theme.css";
-
-/* ---- Type scale -----------------------------------------------------------------------------
-   A single multiplier over the shared type scale.
-
-   The library's scale is sound; it is just set a step small for a dense, dark, data-heavy view
-   read at arm's length. Scaling every step by the same factor raises everything without
-   flattening the hierarchy — the ratios between xs/sm/base/lg are preserved exactly, which is
-   what a per-token nudge (+1px each) would have quietly destroyed.
-
-   Deliberately overridden HERE rather than in @nuvek/ui: that library is shared, and this is a
-   preference of this viewer, not a defect in the design system. `--text-scale` is the one knob.
-   Line heights are unitless ratios in the theme, so they follow the new sizes unchanged. */
-@theme {
-  --text-scale: 1.1;
-  --text-xs: calc(0.75rem * var(--text-scale));
-  --text-sm: calc(0.875rem * var(--text-scale));
-  --text-base: calc(1rem * var(--text-scale));
-  --text-lg: calc(1.125rem * var(--text-scale));
-  --text-xl: calc(1.25rem * var(--text-scale));
-  --text-2xl: calc(1.5rem * var(--text-scale));
-
-  /* Loading skeleton in the node detail panel. */
-  --animate-skeleton: skeleton 1.2s ease-in-out infinite;
-  @keyframes skeleton {
-    50% { opacity: 0.45; }
-  }
-}
+@import "./graph-viewer.css";
 
 html,
 body,
@@ -38,74 +11,4 @@ body,
 
 body {
   overflow: hidden;
-}
-
-/* Lets `block-size: auto` be transitioned — used by the HUD's collapsible sections. */
-:root {
-  interpolate-size: allow-keywords;
-}
-
-/* ---- Scrollbars ----------------------------------------------------------------------------
-   Themed off the shared tokens so the panels' scrollbars stop looking like OS chrome bolted
-   onto glass. `scrollbar-width`/`scrollbar-color` is the actual CSS spec and — crucially — is
-   inherited, so declaring it once here themes every scroll container in the app.
-
-   The ::-webkit-scrollbar-* pseudo-elements are the older, richer, non-standard route. They are
-   NOT layered on top: Chromium ignores them outright as soon as either standard property is set,
-   so mixing the two silently yields whichever the browser prefers. They live behind
-   `@supports not` instead, serving only the engines that lack the standard properties. */
-:root {
-  --scrollbar-thumb: color-mix(in srgb, var(--color-fg) 20%, transparent);
-  --scrollbar-thumb-active: color-mix(in srgb, var(--color-fg) 40%, transparent);
-  --scrollbar-track: transparent;
-
-  scrollbar-width: thin;
-  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
-}
-
-@supports not (scrollbar-color: auto) {
-  ::-webkit-scrollbar {
-    inline-size: 10px;
-    block-size: 10px;
-  }
-  ::-webkit-scrollbar-track,
-  ::-webkit-scrollbar-corner {
-    background: var(--scrollbar-track);
-  }
-  ::-webkit-scrollbar-thumb {
-    background: var(--scrollbar-thumb);
-    border-radius: 9999px;
-    /* Transparent border + padding-box clip insets the thumb visually while leaving the full
-       10px as grab target. */
-    border: 3px solid transparent;
-    background-clip: padding-box;
-  }
-  ::-webkit-scrollbar-thumb:hover {
-    background: var(--scrollbar-thumb-active);
-    background-clip: padding-box;
-  }
-}
-
-/* Hand the scrollbar back to the OS when the user has asked for system colours. */
-@media (forced-colors: active) {
-  :root {
-    scrollbar-color: auto;
-  }
-}
-
-/* Floating glass panel shared by the HUD, the view toggle and the detail overlay. Its scrollbar
-   recedes until the pointer or keyboard is actually in the panel (inherited, so it covers the
-   nested legend list too). Padding and stacking are left to each use site (`px-4 py-3 z-10`),
-   so they are overridden by ordinary utilities rather than by cascade order. */
-@utility graph-panel {
-  position: fixed;
-  background: var(--color-glass);
-  border: 1px solid var(--color-border-strong);
-  border-radius: var(--radius-lg);
-  backdrop-filter: blur(8px);
-  box-shadow: var(--shadow-xl);
-  &:hover,
-  &:focus-within {
-    scrollbar-color: var(--scrollbar-thumb-active) var(--scrollbar-track);
-  }
 }
