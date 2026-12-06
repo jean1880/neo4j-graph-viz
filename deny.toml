@@ -40,9 +40,9 @@ confidence-threshold = 0.9
 
 [bans]
 multiple-versions = "warn"
-# The git dependencies are pinned by tag/rev but carry no version requirement, which cargo-deny
-# reports as a wildcard.
-wildcards = "allow"
+# The git dependencies carry an explicit version requirement beside their tag/rev, so no
+# dependency needs a wildcard exemption.
+wildcards = "deny"
 highlight = "all"
 
 [sources]
