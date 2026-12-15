@@ -106,7 +106,8 @@ Two Makefile conventions worth not breaking:
 ## Deploy
 
 CI (`.github/workflows/build.yml`) gates then builds on push to the default branch, publishing
-to GHCR (and to Docker Hub only if a `DOCKER_HUB_USERNAME` secret exists, so forks build green).
+to Docker Hub only if a `DOCKER_HUB_USERNAME` secret exists and to GHCR only if the `GHCR_PUSH`
+variable is `'true'` (with a `GHCR_TOKEN` secret), so forks build green.
 `linux/amd64` only — add platforms to the `platforms:` list if you need them.
 
 Run the image with the environment injected by your orchestrator. The container defaults to
