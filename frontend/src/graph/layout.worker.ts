@@ -9,7 +9,7 @@ import {
   forceZ,
   type Simulation,
 } from 'd3-force-3d'
-import { settleAround, type Anchors } from './around'
+import { countFree, placeNew, settleAround, type Anchors } from './around'
 import { GpuLayout } from './gpu/gpuLayout'
 import type { LayoutSettings } from './settings'
 
@@ -69,6 +69,7 @@ const ALPHA_DECAY = 0.045
 const ALPHA_MIN = 0.006
 const REACH = 1.5
 const PAUSE_MS = 50
+const FEW_FREE = 300
 
 /** Fixed tuning that is not user-facing; mirrors `simulation.ts`. */
 const TUNING = {
@@ -109,9 +110,9 @@ function post(type: 'tick' | 'end') {
  * Both paths follow it: d3 decays alpha itself, and the GPU is handed the same values so the two
  * converge identically rather than merely similarly.
  */
-function alphaSchedule(): number[] {
+function alphaSchedule(from = ALPHA): number[] {
   const out: number[] = []
-  let a = ALPHA
+  let a = from
   while (a > ALPHA_MIN) {
     a += (0 - a) * ALPHA_DECAY
     out.push(a)
@@ -119,22 +120,22 @@ function alphaSchedule(): number[] {
   return out
 }
 
-/** Finds room for the nodes that are new among the anchored ones, which stay where they are. */
+/** Shows the new nodes near their neighbours, then finds room for them among the anchored ones, which stay where they are. */
 async function startAround(msg: StartMessage, anchors: Anchors) {
   const mine = generation
-  const { dist, settings, dimensions } = msg
-  const linkDist = dist * settings.linkDistance
-  const forces = {
-    charge: (-(dist * dist) / TUNING[dimensions].chargeDivisor) * settings.repel,
-    linkDist,
-    linkStrength: settings.linkForce,
-    reach: linkDist * REACH,
-  }
   const t0 = performance.now()
-  let shown = t0
-  let positions = msg.positions
-  const ticks = settleAround(positions, msg.radii, msg.links, anchors, dimensions, forces, alphaSchedule())
-  for (positions of ticks) {
+  const { fixed } = anchors
+  msg.positions = placeNew(msg.positions, msg.links, anchors)
+  if (!msg.immediate) ctx.postMessage({ type: 'tick', run, positions: msg.positions.slice() })
+
+  const free = countFree(fixed)
+  const alpha = free > FEW_FREE ? await startGpu(msg, fixed.length, fixed) : ALPHA
+  if (alpha === null || mine !== generation) return
+
+  const { positions, radii, links, dimensions } = msg
+  const forces = { ...forcesOf(msg), reach: reachAround(msg) }
+  let shown = performance.now()
+  for (const _ of settleAround(positions, radii, links, fixed, dimensions, forces, alphaSchedule(alpha))) {
     if (performance.now() - shown < PAUSE_MS) continue
     if (!msg.immediate) ctx.postMessage({ type: 'tick', run, positions: positions.slice() })
     await new Promise((resolve) => setTimeout(resolve))
@@ -142,7 +143,23 @@ async function startAround(msg: StartMessage, anchors: Anchors) {
     shown = performance.now()
   }
   ctx.postMessage({ type: 'end', run, positions }, [positions.buffer])
-  console.info(`[layout] around · ${positions.length / 3} nodes · ${(performance.now() - t0).toFixed(0)} ms`)
+  console.info(
+    `[layout] around · ${free} of ${fixed.length} nodes · ${(performance.now() - t0).toFixed(0)} ms`,
+  )
+}
+
+/** Returns the strengths and lengths of the forces that every method uses. */
+function forcesOf({ dist, settings, dimensions }: StartMessage) {
+  return {
+    charge: (-(dist * dist) / TUNING[dimensions].chargeDivisor) * settings.repel,
+    linkDist: dist * settings.linkDistance,
+    linkStrength: settings.linkForce,
+  }
+}
+
+/** Returns how far nodes push each other while only the new ones move. */
+function reachAround({ dist, settings }: StartMessage): number {
+  return dist * settings.linkDistance * REACH
 }
 
 const GPU_BATCH = 4
@@ -150,8 +167,8 @@ let gpu: GpuLayout | null = null
 let created: Promise<GpuLayout | null> | null = null
 let generation = 0
 
-/** Settles the graph on the GPU in batches of ticks, and returns null or the alpha from which the CPU has to go on. */
-async function startGpu(msg: StartMessage, n: number): Promise<number | null> {
+/** Settles the graph, or its nodes that are not fixed, on the GPU in batches of ticks, and returns null or the alpha from which the CPU has to go on. */
+async function startGpu(msg: StartMessage, n: number, fixed?: Uint8Array): Promise<number | null> {
   const mine = generation
   gpu = await (created ??= GpuLayout.create())
   if (mine !== generation) return null
@@ -161,17 +178,18 @@ async function startGpu(msg: StartMessage, n: number): Promise<number | null> {
   const { dist, settings } = msg
 
   try {
+    if (fixed) await gpu.allowFixed()
+    if (mine !== generation) return null
     gpu.load({
       positions: msg.positions,
       radii: msg.radii,
       links: msg.links,
       dimensions: msg.dimensions,
       dist,
-      charge: (-(dist * dist) / tuning.chargeDivisor) * settings.repel,
-      linkDist: dist * settings.linkDistance,
-      linkStrength: settings.linkForce,
-      centre: settings.centreForce,
-      distanceMax: dist * settings.linkDistance * tuning.distanceMaxFactor,
+      ...forcesOf(msg),
+      centre: fixed ? 0 : settings.centreForce,
+      distanceMax: fixed ? reachAround(msg) : dist * settings.linkDistance * tuning.distanceMaxFactor,
+      fixed,
     })
 
     const schedule = alphaSchedule()

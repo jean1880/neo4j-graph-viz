@@ -9,9 +9,10 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createServer as createVite } from 'vite'
 
-const LIMIT_MS = 240_000
+const LIMIT_MS = 900_000
 const RMS_TOLERANCE = 0.03
 const P99_TOLERANCE = 0.06
+const NEAR_LIMIT = 2
 const BROWSERS = ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser']
 const PAGE = '<!doctype html><script type="module" src="/tests/pages/layout.js"></script>'
 
@@ -153,7 +154,84 @@ function handedOver({ failure, steps, kept, finite }, mostSteps, builds) {
   assert.equal(steps.filter((step) => step.built).length, builds)
 }
 
+/** Asserts that known nodes kept every bit of their places, and that the new ones moved and ended near a neighbour. */
+function stayed({ moved, near, stirred, ...rest }, { exact = false, spoiled = false }) {
+  const { kept, finite, limited, tree } = rest
+  assert.deepEqual({ moved, kept, finite, limited, tree }, { moved: 0, kept: true, finite: true, limited: spoiled, tree: !exact })
+  within('near', near, 0.1, NEAR_LIMIT)
+  within('stirred', stirred, 0.01, 200)
+}
+
+/** Asserts that only free nodes got a force, and the one of all pairs. */
+function closeForcesAmongFixed(found, { exact, p99 = P99_TOLERANCE }) {
+  assert.equal(found.moved, 0)
+  within('rms', found.rms, 0, exact ? 0.001 : RMS_TOLERANCE)
+  within('p99', found.p99, 0, p99)
+}
+
+/** Asserts that the worker put new nodes near their neighbours, never sent a known one elsewhere and left no buffers. */
+function foundRoom({ live, length, moved, near, finite, runs }, { nodes, added }) {
+  assert.deepEqual({ live, length, moved, finite, runs }, { live: 0, length: (nodes + added) * 3, moved: 0, finite: true, runs: [7] })
+  within('near', near, 0.1, NEAR_LIMIT)
+}
+
 const CASES = {
+  'known nodes stay to the bit while the card settles new ones': ['anchored', { known: 9000, added: 1000 }, stayed],
+  'known nodes stay to the bit with the exact method': ['anchored', { known: 400, added: 100, exact: true }, stayed],
+  'known nodes stay after useless positions': ['anchored', { known: 9000, added: 1000, spoiled: true }, stayed],
+  'known nodes stay after useless positions with the exact method': [
+    'anchored', { known: 400, added: 100, exact: true, spoiled: true }, stayed,
+  ],
+  'one new node finds room': ['anchored', { known: 5000, added: 1 }, stayed],
+  'more new nodes than known ones find room': ['anchored', { known: 1500, added: 1501 }, stayed],
+  'new nodes get the forces of all pairs': [
+    'anchoredForces', { nodes: 60000, every: 5, clustered: true, reach: 60 }, closeForcesAmongFixed,
+  ],
+  'new nodes get the forces of all pairs when the work is split anywhere': [
+    'anchoredForces', { nodes: 9000, every: 3, clustered: false, firstStep: 1000 }, closeForcesAmongFixed,
+  ],
+  'new nodes get the forces of all pairs with the exact method': [
+    'anchoredForces', { nodes: 9000, every: 3, clustered: true, exact: true, firstStep: 1000 }, closeForcesAmongFixed,
+  ],
+  'a new node in a crowd goes no further than a link in one tick': [
+    'crowded', { nodes: 2000 }, ({ away }) => within('away', away, 39.9, 40.1),
+  ],
+  'a new node in a crowd goes no further than a link in one tick with the exact method': [
+    'crowded', { nodes: 2000, exact: true }, ({ away }) => within('away', away, 39.9, 40.1),
+  ],
+  'a graph without known nodes costs the card what it did': [
+    'passes', { nodes: 20000 }, ({ groups, made, timing }) => {
+      const build = [79, 40, 10, 3, 1, 1, 1, 1]
+      assert.deepEqual(groups, [...build, 313, 79, ...build, 313, 79])
+      assert.equal(made - timing, 15)
+    },
+  ],
+  'a graph without known nodes costs the card what it did with the exact method': [
+    'passes', { nodes: 9000, exact: true }, ({ groups, made, timing }) => {
+      assert.deepEqual(groups, [36, 36, 36, 36])
+      assert.equal(made - timing, 8)
+    },
+  ],
+  'the worker settles new nodes on the card': [
+    'work', { nodes: 400, added: 301 }, (found, options) => {
+      foundRoom(found, options)
+      assert.equal(found.results, 24)
+      assert.ok(found.made > 0)
+    },
+  ],
+  'the worker settles a few new nodes without the card': [
+    'work', { nodes: 400, added: 300 }, (found, options) => {
+      foundRoom(found, options)
+      assert.equal(found.made, 0)
+    },
+  ],
+  'the worker keeps known nodes in place when the card returns useless results': [
+    'work', { nodes: 400, added: 301, goodResults: 3 }, (found, options) => {
+      foundRoom(found, options)
+      assert.ok(found.made > 0)
+      within('share of the way from the start', found.fromGood / found.fromStart, 0, 0.5)
+    },
+  ],
   'known nodes stay when others are added, also in a later page': [
     'steady', { nodes: 3000, added: 30, dimensions: 2 }, ({ settled, here, later, stay, finite }) => {
       within('settled', settled, 10, 100_000)
@@ -400,6 +478,14 @@ const CASES = {
 }
 
 const IN_3D = {
+  'known nodes stay to the bit while the card settles new ones': {},
+  'known nodes stay to the bit with the exact method': {},
+  'known nodes stay after useless positions': {},
+  'one new node finds room': {},
+  'new nodes get the forces of all pairs': { p99: 0.08 },
+  'new nodes get the forces of all pairs with the exact method': {},
+  'the worker settles new nodes on the card': {},
+  'the worker keeps known nodes in place when the card returns useless results': {},
   'known nodes stay when others are added, also in a later page': {},
   'the exact method agrees with the reference': { nodes: 20000 },
   'the exact method may split its work anywhere': {},

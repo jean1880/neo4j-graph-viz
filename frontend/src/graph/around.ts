@@ -26,11 +26,25 @@ function spreadOf(positions: Float32Array, chosen: number[]): { middle: number[]
   return { middle, size: Math.sqrt(squares / chosen.length) }
 }
 
+/** Returns the numbers of the nodes that carry the given mark. */
+function marked(fixed: Uint8Array, mark: 0 | 1): number[] {
+  const out: number[] = []
+  for (let i = 0; i < fixed.length; i++) if (fixed[i] === mark) out.push(i)
+  return out
+}
+
+/** Returns how many nodes are free to move. */
+export function countFree(fixed: Uint8Array): number {
+  return fixed.reduce((sum, mark) => sum + 1 - mark, 0)
+}
+
 /** Returns the nodes linked to each free node, leaving out links to itself. */
 function neighboursOf(fixed: Uint8Array, links: Int32Array): number[][] {
-  const out: number[][] = Array.from(fixed, () => [])
+  const out: number[][] = new Array(fixed.length)
+  for (const i of marked(fixed, 0)) out[i] = []
   for (let j = 0; j < links.length; j += 2) {
-    const [s, t] = [links[j], links[j + 1]]
+    const s = links[j]
+    const t = links[j + 1]
     if (s === t) continue
     if (!fixed[s]) out[s].push(t)
     if (!fixed[t]) out[t].push(s)
@@ -38,14 +52,17 @@ function neighboursOf(fixed: Uint8Array, links: Int32Array): number[][] {
   return out
 }
 
-/** Moves each free node from its place in the server's layout to the matching place among the fixed ones. */
-function guessPlaces(
-  positions: Float32Array,
+/** Returns all positions with each free node moved from its place in the server's layout to the matching place among the fixed ones. */
+export function placeNew(
+  start: Float32Array,
+  links: Int32Array,
   { fixed, homes }: Anchors,
-  free: number[],
-  neighbours: number[][],
-): void {
-  const anchored = Array.from(fixed, (_, i) => i).filter((i) => fixed[i])
+): Float32Array<ArrayBuffer> {
+  const positions = new Float32Array(start)
+  const free = marked(fixed, 0)
+  if (free.length === 0) return positions
+  const neighbours = neighboursOf(fixed, links)
+  const anchored = marked(fixed, 1)
   const from = spreadOf(homes, anchored)
   const to = spreadOf(positions, anchored)
   const scale = from.size > 0 && to.size > 0 ? to.size / from.size : 1
@@ -77,6 +94,7 @@ function guessPlaces(
       positions[i * 3 + axis] = to.middle[axis] + (homes[i * 3 + axis] - from.middle[axis]) * scale
     }
   }
+  return positions
 }
 
 /** Groups nodes by the cell they are in, so that the near ones can be found without trying all. */
@@ -115,28 +133,22 @@ class Cells {
   }
 }
 
-/** Finds room for the free nodes among the fixed ones, one tick at a time; yields all positions, always in the same array. */
+/** Moves the free nodes to where there is room among the fixed ones, one tick at a time; yields after each. */
 export function* settleAround(
-  start: Float32Array,
+  positions: Float32Array,
   radii: Float32Array,
   links: Int32Array,
-  anchors: Anchors,
+  fixed: Uint8Array,
   dimensions: 2 | 3,
   forces: Forces,
   alphas: number[],
-): Generator<Float32Array> {
-  const { fixed } = anchors
-  const positions = start.slice()
-  const all = Array.from(fixed, (_, i) => i)
-  const free = all.filter((i) => !fixed[i])
+): Generator<void> {
+  const free = marked(fixed, 0)
   const neighbours = neighboursOf(fixed, links)
-  if (free.length > 0) guessPlaces(positions, anchors, free, neighbours)
-  yield positions
-  if (free.length === 0) return
 
   const { charge, linkDist, linkStrength, reach } = forces
   const speed = new Float32Array(positions.length)
-  const still = new Cells(positions, reach, all.filter((i) => fixed[i]))
+  const still = new Cells(positions, reach, marked(fixed, 1))
   const push = [0, 0, 0]
   for (const alpha of alphas) {
     const moving = new Cells(positions, reach, free)
@@ -184,6 +196,6 @@ export function* settleAround(
     for (const i of free) {
       for (let axis = 0; axis < dimensions; axis++) positions[i * 3 + axis] += speed[i * 3 + axis]
     }
-    yield positions
+    yield
   }
 }

@@ -1,3 +1,4 @@
+import { placeNew } from '/src/graph/around.ts'
 import { GpuLayout } from '/src/graph/gpu/gpuLayout.ts'
 
 const ALPHA = 0.35
@@ -49,6 +50,128 @@ export function makeGraph(n, clustered, dimensions = 2) {
   }
 }
 
+/** Builds a graph with links between near nodes, in which the last ones are new and the known ones have moved away from home. */
+function makeMesh(known, added, dimensions = 2) {
+  const nodes = known + added
+  const random = generator(5)
+  const side = Math.ceil(nodes ** (1 / dimensions))
+  const ids = Uint32Array.from({ length: nodes }, (_, i) => i)
+  for (let i = nodes - 1; i > 0; i--) {
+    const j = Math.floor(random() * (i + 1))
+    ;[ids[i], ids[j]] = [ids[j], ids[i]]
+  }
+  const homes = new Float32Array(nodes * 3)
+  const links = []
+  for (let cell = 0; cell < nodes; cell++) {
+    for (let axis = 0; axis < dimensions; axis++) {
+      const step = side ** axis
+      const at = Math.floor(cell / step) % side
+      homes[ids[cell] * 3 + axis] = (at - side / 2 + random() * 0.5) * 40
+      if (at + 1 < side && cell + step < nodes) links.push(ids[cell], ids[cell + step])
+    }
+  }
+  const fixed = new Uint8Array(nodes).fill(1, 0, known)
+  const positions = homes.map((at, k) => (fixed[Math.floor(k / 3)] && k % 3 < dimensions ? at * 1.25 + 7 : at))
+  return {
+    ...withoutLinks(1, dimensions),
+    positions,
+    radii: new Float32Array(nodes).fill(4),
+    links: Int32Array.from(links),
+    distanceMax: 60,
+    anchors: { fixed, homes },
+  }
+}
+
+/** Returns how many numbers of known nodes changed, and the longest way from a new node to its nearest neighbour as a share of the usual link. */
+function placesOf({ positions: before, links, anchors: { fixed } }, after) {
+  const moved = after.reduce((sum, at, k) => sum + (fixed[Math.floor(k / 3)] && !Object.is(at, before[k]) ? 1 : 0), 0)
+  const nearest = new Float32Array(fixed.length).fill(Infinity)
+  const lengths = new Float32Array(links.length / 2).map((_, e) => {
+    const [s, t] = [links[e * 2], links[e * 2 + 1]]
+    const length = Math.hypot(...[0, 1, 2].map((axis) => after[s * 3 + axis] - after[t * 3 + axis]))
+    for (const i of [s, t]) nearest[i] = Math.min(nearest[i], length)
+    return length
+  })
+  const usual = lengths.sort()[lengths.length >> 1]
+  const near = nearest.reduce((most, length, i) => (fixed[i] ? most : Math.max(most, length)), 0) / usual
+  return { moved, near }
+}
+
+/** Settles the new nodes of a graph among the known ones, with one useless result on the way if asked. */
+async function anchored(gpu, { known, added, exact, spoiled, dimensions }) {
+  const graph = makeMesh(known, added, dimensions)
+  const start = placeNew(graph.positions, graph.links, graph.anchors)
+  gpu.exactLimit = exact ? Infinity : 0
+  await gpu.allowFixed()
+  gpu.load({ ...graph, positions: start, fixed: graph.anchors.fixed })
+  if (spoiled) spoilTicks(gpu, NaN, 6, 1)
+  const alphas = schedule()
+  let after = start
+  let moved = 0
+  try {
+    for (let i = 0; i < alphas.length; i += 4) {
+      after = await gpu.run(alphas.slice(i, i + 4))
+      moved = Math.max(moved, placesOf(graph, after).moved)
+    }
+  } finally {
+    delete gpu.tick
+  }
+  return {
+    moved,
+    near: placesOf(graph, after).near,
+    kept: gpu.lastGood.positions.every((at, k) => Object.is(at, after[k])),
+    finite: after.every(Number.isFinite),
+    stirred: (meanMove(start, after) * (known + added)) / added,
+    limited: limited(gpu),
+    tree: gpu.tree !== null,
+  }
+}
+
+/** Compares the forces on the free nodes of a generated graph with the exact ones, and counts what changed of the fixed ones. */
+async function anchoredForces(gpu, { nodes, every, clustered, exact, firstStep, reach, dimensions }) {
+  const graph = makeGraph(nodes, clustered, dimensions)
+  if (reach) graph.distanceMax = reach
+  const fixed = new Uint8Array(nodes).map((_, i) => (i % every === 1 ? 0 : 1))
+  gpu.exactLimit = exact ? Infinity : 0
+  await gpu.allowFixed()
+  const found = await forceErrors(gpu, { ...graph, fixed }, { firstStep })
+  return { ...found, moved: placesOf({ ...graph, anchors: { fixed } }, gpu.lastGood.positions).moved }
+}
+
+/** Runs one tick on a new node in the middle of a crowd of known ones and returns how far it went. */
+async function crowded(gpu, { nodes, exact }) {
+  const graph = withoutLinks(nodes)
+  graph.positions.set(graph.positions.map((at) => at / 1000))
+  gpu.exactLimit = exact ? Infinity : 0
+  await gpu.allowFixed()
+  gpu.load({ ...graph, fixed: new Uint8Array(nodes).fill(1, 1) })
+  const moved = await gpu.run([ALPHA])
+  return { away: Math.hypot(moved[0] - graph.positions[0], moved[1] - graph.positions[1]) }
+}
+
+/** Returns the work the card is given for two ticks of a graph, in workgroups per dispatch, and the number of buffers made. */
+async function passes(gpu, { nodes, exact }) {
+  const { dispatchWorkgroups } = GPUComputePassEncoder.prototype
+  const groups = []
+  GPUComputePassEncoder.prototype.dispatchWorkgroups = function (count) {
+    groups.push(count)
+    dispatchWorkgroups.call(this, count)
+  }
+  gpu.exactLimit = exact ? Infinity : 0
+  gpu.resize = () => {}
+  try {
+    return await countBuffers(gpu, async () => {
+      gpu.load(withoutLinks(nodes))
+      gpu.stepNodes = nodes
+      await gpu.run([ALPHA, ALPHA])
+      return { groups, timing: gpu.clock ? 2 : 0 }
+    })
+  } finally {
+    GPUComputePassEncoder.prototype.dispatchWorkgroups = dispatchWorkgroups
+    delete gpu.resize
+  }
+}
+
 /** Computes the force on one node from every other node and from its links. */
 function exactForce(graph, degree, i, alpha) {
   const { positions: p, radii, links } = graph
@@ -90,20 +213,22 @@ async function compareForces(gpu, { nodes, clustered, exact, firstStep, dimensio
   return forceErrors(gpu, graph, { firstStep })
 }
 
-/** Returns the errors of one tick's forces on sampled nodes, as shares of the root mean square force. */
+/** Returns the errors of one tick's forces on sampled free nodes, without a limit on their speed, as shares of the root mean square force. */
 async function forceErrors(gpu, graph, { firstStep, alpha = ALPHA }) {
   const nodes = graph.radii.length
   const degree = new Uint32Array(nodes)
   for (const end of graph.links) degree[end]++
   gpu.load(graph)
   if (firstStep) gpu.stepNodes = firstStep
+  gpu.maxSpeed = 0
   const moved = await gpu.run([alpha])
   const errors = []
   let errorSum = 0
   let forceSum = 0
-  const samples = Math.min(1000, nodes)
+  const free = Array.from(degree, (_, i) => i).filter((i) => !graph.fixed?.[i])
+  const samples = Math.min(1000, free.length)
   for (let s = 0; s < samples; s++) {
-    const i = Math.floor((s * nodes) / samples)
+    const i = free[Math.floor((s * free.length) / samples)]
     const force = exactForce(graph, degree, i, alpha)
     const error = Math.hypot(
       ...force.map((f, axis) => (moved[i * 3 + axis] - graph.positions[i * 3 + axis]) / DECAY - f),
@@ -569,8 +694,8 @@ function meanMove(from, to) {
   return sum / (to.length / 3)
 }
 
-/** Starts the real worker on a graph, which may get useless results after some good ones, and returns what it sent and still holds. */
-async function work(_, { nodes, spoiled, stop, goodResults, linked }) {
+/** Starts the real worker on a graph, which may have new nodes among known ones or get useless results after some good ones, and returns what it sent and still holds. */
+async function work(_, { nodes, added, spoiled, stop, goodResults, linked, dimensions: wanted }) {
   const worker = new Worker('/tests/pages/worker.js', { type: 'module' })
   const waiting = new Map()
   const sent = []
@@ -582,12 +707,13 @@ async function work(_, { nodes, spoiled, stop, goodResults, linked }) {
   worker.onerror = (event) => [...waiting.values()].forEach((done) => done({ error: event.message }))
   const { error } = await next('ready')
   if (error) throw new Error(error)
-  const { positions, radii, links, dimensions, dist } = linked ? makeGraph(nodes, true) : withoutLinks(nodes)
+  const known = added ? makeMesh(nodes, added, wanted) : null
+  const { positions, radii, links, dimensions, dist, anchors } = known ?? (linked ? makeGraph(nodes, true) : withoutLinks(nodes))
   if (spoiled !== undefined) positions[0] = Number(spoiled)
   if (goodResults !== undefined) worker.postMessage({ type: 'spoil', goodResults })
   const settings = { linkDistance: 1, repel: 1, linkForce: 0.3, centreForce: 0.01 }
   const done = next(stop ? 'tick' : 'end')
-  const graph = { positions, radii, links, dimensions, dist }
+  const graph = { positions, radii, links, dimensions, dist, anchors }
   worker.postMessage({ type: 'start', ...graph, settings, immediate: false, run: 7 })
   const last = await done
   if (stop) worker.postMessage({ type: 'stop' })
@@ -604,10 +730,14 @@ async function work(_, { nodes, spoiled, stop, goodResults, linked }) {
     runs: [...new Set(sent.map((result) => result.run))],
     results: sent.length,
   }
+  if (known) {
+    const places = sent.map((result) => placesOf(known, result.positions))
+    Object.assign(found, { moved: Math.max(...places.map(({ moved }) => moved)), near: places.at(-1).near })
+  }
   if (goodResults > 0) {
-    const [good, after] = [sent[goodResults - 1].positions, sent[goodResults].positions]
-    found.fromGood = meanMove(good, after)
-    found.fromStart = meanMove(positions, after)
+    const states = [...(known ? [] : [positions]), ...sent.map((result) => result.positions)]
+    found.fromGood = meanMove(states[goodResults], states[goodResults + 1])
+    found.fromStart = meanMove(states[0], states[goodResults + 1])
   }
   return found
 }
@@ -653,6 +783,10 @@ async function steady(_, { nodes, added, dimensions }) {
 
 const jobs = {
   steady,
+  anchored,
+  anchoredForces,
+  crowded,
+  passes,
   compareForces,
   settle,
   dense,

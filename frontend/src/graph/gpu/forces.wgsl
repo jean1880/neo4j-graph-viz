@@ -12,6 +12,8 @@ struct Params {
   velocityDecay: f32,
   collideStrength: f32,
   maxStiffness: f32,
+  maxSpeed: f32,
+  free: u32,
 };
 
 @group(0) @binding(0) var<storage, read_write> pos: array<vec4<f32>>;
@@ -24,22 +26,32 @@ struct Params {
 
 const TILE: u32 = 256u;
 
+override SOME_FIXED: bool = false;
+
 var<workgroup> tilePos: array<vec4<f32>, 256>;
 var<workgroup> tileRad: array<f32, 256>;
+
+// Number of nodes that move, which come before the fixed ones.
+fn movable() -> u32 {
+  if (SOME_FIXED) {
+    return P.free;
+  }
+  return P.n;
+}
 
 // Share of its links' pull that a node takes: all of it, unless their summed strength is above the limit.
 fn eased(stiffness: f32) -> f32 {
   return select(1.0, P.maxStiffness / stiffness, stiffness > P.maxStiffness);
 }
 
-// Adds the forces from the nodes between P.start and P.end to every node, and the links after the last range.
+// Adds the forces from the nodes between P.start and P.end to every free node, and the links after the last range.
 @compute @workgroup_size(256)
 fn forces(
   @builtin(global_invocation_id) gid: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
   let i = gid.x;
-  let n = P.n;
+  let n = movable();
   let flat = P.dims == 2u;
 
   var p = vec3<f32>(0.0, 0.0, 0.0);
@@ -94,7 +106,7 @@ fn forces(
   if (i >= n) {
     return;
   }
-  if (P.end < n) {
+  if (P.end < P.n) {
     vel[i] = vec4<f32>(vel[i].xyz + acc, 0.0);
     return;
   }
@@ -126,12 +138,18 @@ fn forces(
   vel[i] = vec4<f32>(v, 0.0);
 }
 
-// Moves every node by its velocity, after all forces have read the same positions.
+// Moves every free node by its velocity, limited if asked, after all forces have read the same positions.
 @compute @workgroup_size(256)
 fn integrate(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i = gid.x;
-  if (i >= P.n) {
+  if (i >= movable()) {
     return;
+  }
+  if (SOME_FIXED && P.maxSpeed > 0.0) {
+    let speed = length(vel[i].xyz);
+    if (speed > P.maxSpeed) {
+      vel[i] = vel[i] * (P.maxSpeed / speed);
+    }
   }
   var p = pos[i].xyz + vel[i].xyz;
   if (P.dims == 2u) {

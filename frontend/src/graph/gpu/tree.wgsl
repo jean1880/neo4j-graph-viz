@@ -5,8 +5,12 @@ struct Level {
   childCount: u32,
 };
 
+// A tree over the slots from start to end, and whether another tree with the links comes after it.
 struct Levels {
   top: u32,
+  start: u32,
+  end: u32,
+  more: u32,
   table: array<vec4<u32>, 16>,
 };
 
@@ -101,6 +105,14 @@ fn scatter(i: u32) -> vec3<f32> {
   return vec3<f32>(vec2<f32>(cos(angle), sin(angle)) * sqrt(1.0 - z * z), z) * reach;
 }
 
+// The first slot of the tree and the one after its last.
+fn slots() -> vec2<u32> {
+  if (SOME_FIXED) {
+    return vec2<u32>(levels.start, levels.end);
+  }
+  return vec2<u32>(0u, P.n);
+}
+
 // Copies each node into curve order.
 @compute @workgroup_size(256)
 fn gather(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -117,8 +129,8 @@ fn leaves(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (gid.x >= level.count) {
     return;
   }
-  let start = gid.x * LEAF;
-  let end = min(start + LEAF, P.n);
+  let start = slots().x + gid.x * LEAF;
+  let end = min(start + LEAF, slots().y);
   let origin = sorted[start].xyz;
   var box = Box(sorted[start], sorted[start]);
   var sums = Sums();
@@ -192,7 +204,7 @@ fn treeForces(@builtin(global_invocation_id) gid: vec3<u32>) {
       let radii = unpack2x16float(m.radii);
       let opening = select(limits.x, limits.y, abs(l - P.distanceMax) < cell.w);
       if (depth > 0u && cell.w < 1e-3 && l2 < 1e-6) {
-        let others = m.count - select(0.0, 1.0, slot >> (LEAF_BITS + 2u * depth) == at);
+        let others = m.count - select(0.0, 1.0, (slot - slots().x) >> (LEAF_BITS + 2u * depth) == at);
         acc = acc + scatter(i) * filled(others) * ((ri + radii.x) * P.collideStrength - charge);
       } else if (l2 >= 1e-6 && cell.w < opening * l) {
         acc = acc - d * (charge * m.count * cellPull(l, m.spread / f32(P.dims)));
@@ -202,8 +214,8 @@ fn treeForces(@builtin(global_invocation_id) gid: vec3<u32>) {
         at = at * 4u;
         continue;
       } else {
-        let start = at * LEAF;
-        let end = min(start + LEAF, P.n);
+        let start = slots().x + at * LEAF;
+        let end = min(start + LEAF, slots().y);
         for (var k = start; k < end; k = k + 1u) {
           if (k == slot) {
             continue;
@@ -232,6 +244,11 @@ fn treeForces(@builtin(global_invocation_id) gid: vec3<u32>) {
       at = at >> 2u;
       depth = depth + 1u;
     }
+  }
+
+  if (SOME_FIXED && levels.more == 1u) {
+    vel[i] = vec4<f32>(vel[i].xyz + acc, 0.0);
+    return;
   }
 
   let first = adjOffset[i];
