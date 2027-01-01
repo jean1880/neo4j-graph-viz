@@ -76,7 +76,7 @@ bench:
 	cargo build --release
 	@echo "Serving a $(BENCH_NODES)-node synthetic graph API on http://127.0.0.1:$(BENCH_PORT)/"
 	GRAPH_FIXTURE_NODES=$(BENCH_NODES) GRAPH_FIXTURE_EDGES=$(BENCH_EDGES) \
-	GRAPH_COMPRESSION=0 BIND=127.0.0.1 PORT=$(BENCH_PORT) \
+	GRAPH_COMPRESSION=0 NEO4J_VIZ_AUTH_MODE=off BIND=127.0.0.1 PORT=$(BENCH_PORT) \
 	./target/release/neo4j-graph-viz
 
 # --- container ------------------------------------------------------------------------------
