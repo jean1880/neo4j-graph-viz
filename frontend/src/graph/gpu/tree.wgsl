@@ -18,7 +18,8 @@ struct Levels {
 @group(1) @binding(0) var<uniform> level: Level;
 @group(1) @binding(1) var<uniform> levels: Levels;
 
-const LEAF: u32 = 8u;
+const LEAF_BITS: u32 = 3u;
+const LEAF: u32 = 1u << LEAF_BITS;
 const OPENING: f32 = 0.5;
 const EDGE_OPENING: f32 = 0.2;
 
@@ -42,6 +43,17 @@ fn meanOverlap(gap: f32, m: vec4<f32>, largest: f32) -> f32 {
   let share = m.z / (m.z + above * above);
   let small = m.y - m.z / above;
   return share * max(gap + largest, 0.0) + (1.0 - share) * max(gap + small, 0.0);
+}
+
+// Fraction from 0 to 1 for a node, in a sequence that fills that range evenly.
+fn fraction(i: u32, step: u32) -> f32 {
+  return f32(i * step) / 4294967296.0;
+}
+
+// Place for one node of a clump within a unit disc, different for each node and evenly spread.
+fn scatter(i: u32) -> vec2<f32> {
+  let angle = fraction(i, 2654435769u) * 6.2831853;
+  return vec2<f32>(cos(angle), sin(angle)) * sqrt(fraction(i, 3242174889u));
 }
 
 // Copies each node into curve order.
@@ -120,14 +132,14 @@ fn parents(@builtin(global_invocation_id) gid: vec3<u32>) {
 @compute @workgroup_size(64)
 fn treeForces(@builtin(global_invocation_id) gid: vec3<u32>) {
   let slot = gid.x + P.start;
-  if (slot >= P.n) {
+  if (slot >= P.end) {
     return;
   }
   let me = sorted[slot];
   let i = me.w;
   let p = bitcast<vec2<f32>>(me.xy);
   let ri = bitcast<f32>(me.z);
-  let charge = P.charge * P.alpha;
+  let charge = select(0.0, P.charge * P.alpha, P.distanceMax > 0.0);
   let maxSq = P.distanceMax * P.distanceMax;
   var acc = vec2<f32>(0.0, 0.0);
 
@@ -144,14 +156,14 @@ fn treeForces(@builtin(global_invocation_id) gid: vec3<u32>) {
     let l = sqrt(l2);
     let nearest = l - cell.z;
 
-    if (nearest <= max(P.distanceMax, ri + cell.w)) {
+    if (!(nearest > max(P.distanceMax, ri + cell.w))) {
       let m = mass[row.x + at];
       let opening = select(OPENING, EDGE_OPENING, abs(l - P.distanceMax) < cell.z);
       let clump = depth > 0u && cell.z < 1e-3 && l2 < 1e-6;
       if (clump) {
-        let angle = f32(i) * 2.3999632;
-        acc = acc + vec2<f32>(cos(angle), sin(angle)) * m.x * ((ri + m.y) * P.collideStrength - charge);
-      } else if (cell.z < opening * l) {
+        let others = m.x - select(0.0, 1.0, slot >> (LEAF_BITS + 2u * depth) == at);
+        acc = acc + scatter(i) * sqrt(others) * ((ri + m.y) * P.collideStrength - charge);
+      } else if (l2 >= 1e-6 && cell.z < opening * l) {
         let inside = clamp(0.5 + (P.distanceMax - l) / max(2.0 * cell.z, 1e-6), 0.0, 1.0);
         acc = acc - d * (charge * m.x * inside / l2);
         acc = acc + d * (m.x * meanOverlap(ri - l, m, cell.w) / l * P.collideStrength);
