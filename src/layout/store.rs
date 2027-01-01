@@ -36,6 +36,7 @@ pub struct Layouts {
     kept: HashMap<u8, Kept>,
     renewed: HashMap<u8, Instant>,
     rested: Option<Instant>,
+    failed: Option<Instant>,
 }
 
 impl Layouts {
@@ -55,6 +56,7 @@ impl Layouts {
             kept,
             renewed: HashMap::new(),
             rested: None,
+            failed: None,
         }
     }
 
@@ -92,6 +94,16 @@ impl Layouts {
     /// Tells whether a requested layout was finished after `asked`.
     pub fn renewed_since(&self, dimensions: u8, asked: Instant) -> bool {
         self.renewed.get(&dimensions).is_some_and(|at| *at > asked)
+    }
+
+    /// Notes that a requested layout got no graph to lay out.
+    pub fn note_failure(&mut self) {
+        self.failed = Some(Instant::now());
+    }
+
+    /// Tells whether a requested layout got no graph, in any number of dimensions, after `asked`.
+    pub fn failed_since(&self, asked: Instant) -> bool {
+        self.failed.is_some_and(|at| at > asked)
     }
 }
 

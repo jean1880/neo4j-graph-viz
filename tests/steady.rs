@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,6 +14,8 @@ use neo4j_graph_viz::layout::{Kept, LayoutOptions, Layouts, SEED_STEP};
 use neo4j_graph_viz::search::SearchOptions;
 use neo4j_graph_viz::state::{AppState, Source};
 use nuvek_auth::{AuthConfig, Authenticator};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
 use tower::ServiceExt;
 
@@ -366,12 +369,18 @@ fn a_file_that_cannot_be_used_does_not_stop_anything() {
 
 /// Returns a server for a synthetic graph that keeps its positions in `file`.
 fn server(nodes: usize, file: Option<PathBuf>) -> (Router, Arc<AppState>) {
+    let source = Source::Fixture {
+        nodes,
+        edges_per_node: 3,
+        seed: 42,
+    };
+    server_of(source, file)
+}
+
+/// Returns a server for the graph of `source` that keeps its positions in `file`.
+fn server_of(source: Source, file: Option<PathBuf>) -> (Router, Arc<AppState>) {
     let state = Arc::new(AppState {
-        source: Source::Fixture {
-            nodes,
-            edges_per_node: 3,
-            seed: 42,
-        },
+        source,
         opts: FetchOptions::default(),
         layout: quick(),
         search: SearchOptions::default(),
@@ -460,6 +469,67 @@ async fn a_caller_who_leaves_does_not_free_the_way_for_a_second_layout() {
     assert!(after != before && after == ask(&app, "").await.2);
     let seed = state.layouts.lock().await.get(2).unwrap().seed;
     assert_eq!(seed, quick().seed + SEED_STEP);
+}
+
+const BOLT_RUN: u8 = 0x10;
+const BOLT_VERSION: [u8; 4] = [0, 0, 1, 4];
+const BOLT_DONE: &[u8] = b"\xb1\x70\xa0";
+const BOLT_REFUSED: &[u8] =
+    b"\xb1\x7f\xa2\x84code\xd0\x25Neo.ClientError.Statement.SyntaxError\x87message\x80";
+
+/// Answers one client of the database, counting its queries and refusing each after a moment.
+async fn refuse_queries(mut socket: TcpStream, queries: &AtomicUsize) -> std::io::Result<()> {
+    socket.read_exact(&mut [0; 20]).await?;
+    socket.write_all(&BOLT_VERSION).await?;
+    loop {
+        let mut message = vec![0; socket.read_u16().await?.into()];
+        socket.read_exact(&mut message).await?;
+        socket.read_u16().await?;
+        let is_query = message.get(1) == Some(&BOLT_RUN);
+        if is_query {
+            queries.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let reply = if is_query { BOLT_REFUSED } else { BOLT_DONE };
+        socket.write_u16(reply.len().try_into().unwrap()).await?;
+        socket.write_all(reply).await?;
+        socket.write_u16(0).await?;
+    }
+}
+
+/// Starts a database that refuses every query, and returns its address and the number of queries it got.
+async fn refusing_database() -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("bolt://{}", listener.local_addr().unwrap());
+    let queries = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&queries);
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let counted = Arc::clone(&counted);
+            tokio::spawn(async move { refuse_queries(socket, &counted).await });
+        }
+    });
+    (address, queries)
+}
+
+#[tokio::test]
+async fn a_failed_new_layout_is_shared_with_those_who_waited_but_not_with_later_callers() {
+    let (address, queries) = refusing_database().await;
+    let graph = neo4rs::Graph::new(address, "", "").await.unwrap();
+    let (app, _) = server_of(Source::Neo4j(graph), None);
+
+    let replies = tokio::join!(
+        ask(&app, "&layout=new"),
+        ask(&app, "&layout=new"),
+        ask(&app, "&layout=new&dims=3"),
+    );
+    for (status, wait, _) in [replies.0, replies.1, replies.2] {
+        assert_eq!((status, wait), (StatusCode::BAD_GATEWAY, None));
+    }
+    assert_eq!(queries.load(Ordering::SeqCst), 1);
+
+    assert_eq!(ask(&app, "&layout=new").await.0, StatusCode::BAD_GATEWAY);
+    assert_eq!(queries.load(Ordering::SeqCst), 2);
 }
 
 /// Compares `actual` with a stored file, or rewrites the file when `UPDATE_SAMPLES` is set.

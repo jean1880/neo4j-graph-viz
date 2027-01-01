@@ -72,9 +72,14 @@ async fn build_locked(
     mut layouts: OwnedMutexGuard<Layouts>,
 ) -> Result<Arc<GraphData>> {
     let fetched = Instant::now();
-    let mut data = tokio::time::timeout(FETCH_LIMIT, state.source.fetch(&state.opts))
+    let found = tokio::time::timeout(FETCH_LIMIT, state.source.fetch(&state.opts))
         .await
-        .context("the graph fetch took too long")??;
+        .context("the graph fetch took too long")
+        .flatten();
+    if renew && found.is_err() {
+        layouts.note_failure();
+    }
+    let mut data = found?;
     let mut opts = state.layout;
     let (data, mut layouts) = tokio::task::spawn_blocking(move || {
         let mut previous = layouts.get(dimensions);
@@ -111,7 +116,7 @@ async fn last_graph(state: &AppState, dimensions: u8) -> Option<Arc<GraphData>> 
     cache.get(&dimensions).map(|s| Arc::clone(&s.data))
 }
 
-/// Lays the graph out from scratch for everyone who asked by now, or returns how long that has to wait.
+/// Lays the graph out from scratch for everyone who asked by now, who also share a failure, or returns how long that has to wait.
 pub async fn new_layout(
     state: &Arc<AppState>,
     dimensions: u8,
@@ -120,6 +125,9 @@ pub async fn new_layout(
     let layouts = Arc::clone(&state.layouts).lock_owned().await;
     if layouts.renewed_since(dimensions, asked) {
         return Ok(last_graph(state, dimensions).await);
+    }
+    if layouts.failed_since(asked) {
+        return Ok(None);
     }
     if let Some(left) = layouts.rest() {
         return Err(left);
