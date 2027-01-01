@@ -23,6 +23,9 @@ const STEP_TARGET_MS = 4
 const MIN_TREE_NODES = 8192
 const FIRST_STEP_PAIRS = 6e7
 const MAX_STEP_NODES = 131_072
+const SLOW_STEP_MS = 16
+const SLOW_BUILD_MS = 100
+const SLOW_STEPS_ALLOWED = 10
 
 const VELOCITY_DECAY = 0.6
 const COLLIDE_STRENGTH = 0.5
@@ -49,6 +52,9 @@ export class GpuLayout {
   private epoch = 0
   private clock: StepClock | null = null
   private stepNodes = MIN_TREE_NODES
+  private buildApart = false
+  private slowSteps = 0
+  private reach = 0
   private latest = new Float32Array(0)
   private config: GpuLayoutInput | null = null
   private tree: Tree | null = null
@@ -123,6 +129,11 @@ export class GpuLayout {
     return !this.lost
   }
 
+  /** The last positions that came back usable, or the loaded ones; empty when nothing is loaded. */
+  get lastGood(): Float32Array {
+    return this.latest
+  }
+
   /** Replaces the loaded graph and resets velocities, or throws when the GPU cannot lay it out. */
   load(input: GpuLayoutInput): void {
     this.release()
@@ -157,6 +168,9 @@ export class GpuLayout {
     this.n = n
     this.config = input
     this.longestStep = 0
+    this.buildApart = false
+    this.slowSteps = 0
+    this.reach = furthest(input)
     if (n === 0) return
     if (Math.ceil(n / WORKGROUP) > device.limits.maxComputeWorkgroupsPerDimension) {
       throw new Error(`gpu layout: ${n} nodes are more than one pass can cover`)
@@ -239,23 +253,45 @@ export class GpuLayout {
 
   /** Runs one tick in short steps and reports whether the load is still current. */
   private async tick(alpha: number, epoch: number): Promise<boolean> {
+    if (this.buildApart && !(await this.step(alpha, 0, 0, epoch))) return false
     for (let start = 0; start < this.n; ) {
       const count = Math.min(this.stepNodes, this.n - start)
-      const from = performance.now()
-      this.submitStep(alpha, start, count)
-      const onCard = this.clock ? await this.clock.read() : null
-      if (onCard === null) await this.device.queue.onSubmittedWorkDone()
-      if (epoch !== this.epoch) return false
-      this.checkHealth()
-      const took = onCard ?? performance.now() - from
-      this.longestStep = Math.max(this.longestStep, took)
-      if (start === 0 || count === this.stepNodes) {
-        const scale = Math.min(1.5, Math.max(0.1, STEP_TARGET_MS / Math.max(took, 0.1)))
-        this.stepNodes = wholeGroups(count * scale, this.tree ? MIN_TREE_NODES : WORKGROUP)
-      }
+      if (!(await this.step(alpha, start, count, epoch))) return false
       start += count
     }
     return true
+  }
+
+  /** Runs one step, or only the tree build for no nodes, sizes the next and reports whether the load is still current. */
+  private async step(alpha: number, start: number, count: number, epoch: number): Promise<boolean> {
+    const from = performance.now()
+    this.submitStep(alpha, start, count)
+    const onCard = this.clock ? await this.clock.read() : null
+    if (onCard === null) await this.device.queue.onSubmittedWorkDone()
+    if (epoch !== this.epoch) return false
+    this.checkHealth()
+    const took = onCard ?? performance.now() - from
+    this.longestStep = Math.max(this.longestStep, took)
+    this.checkPace(count, took)
+    if (count > 0 && (start === 0 || count === this.stepNodes)) this.resize(count, took)
+    if (this.tree && start === 0 && took > SLOW_STEP_MS) this.buildApart = true
+    return true
+  }
+
+  /** Sizes the next step to take the target time, keeping tree steps large unless those are slow. */
+  private resize(count: number, took: number): void {
+    const scale = Math.min(1.5, Math.max(0.1, STEP_TARGET_MS / Math.max(took, 0.1)))
+    const large = this.tree !== null && (took * MIN_TREE_NODES) / count <= SLOW_STEP_MS
+    this.stepNodes = wholeGroups(count * scale, large ? MIN_TREE_NODES : WORKGROUP)
+  }
+
+  /** Throws when steps that cannot be made shorter have been slow too often. */
+  private checkPace(count: number, took: number): void {
+    const shortest = count === 0 || this.stepNodes === WORKGROUP
+    if (!shortest || took <= (count === 0 ? SLOW_BUILD_MS : SLOW_STEP_MS)) return
+    if (++this.slowSteps >= SLOW_STEPS_ALLOWED) {
+      throw new Error(`gpu layout: the card is too slow, ${took.toFixed(0)} ms for its shortest step`)
+    }
   }
 
   /** Submits the forces on (tree) or from (exact) one range of nodes, with the tree before the first and the move after the last. */
@@ -282,8 +318,8 @@ export class GpuLayout {
     const encoder = device.createCommandEncoder()
     const pass = encoder.beginComputePass({ timestampWrites: clock?.writes })
     if (tree) {
-      if (start === 0) tree.encodeBuild(pass)
-      tree.encodeForces(pass, count)
+      if (count === 0 || (start === 0 && !this.buildApart)) tree.encodeBuild(pass)
+      if (count > 0) tree.encodeForces(pass, count)
     } else {
       pass.setBindGroup(0, bindGroup)
       pass.setPipeline(this.pipelines.forces)
@@ -299,7 +335,7 @@ export class GpuLayout {
     device.queue.submit([encoder.finish()])
   }
 
-  /** Copies the positions from the GPU into `latest` and reports whether the load is still current. */
+  /** Copies the positions from the GPU into `latest` and reports whether the load is still current, or throws when they are unusable. */
   private async readBack(epoch: number): Promise<boolean> {
     const { device, pos, staging, n, latest } = this
     if (!pos || !staging) return false
@@ -315,6 +351,7 @@ export class GpuLayout {
     if (epoch !== this.epoch) return false
     this.checkHealth()
     const packed = new Float32Array(staging.getMappedRange())
+    if (!allWithin(packed, this.reach)) throw new Error('gpu layout: the positions have diverged')
     for (let i = 0; i < n; i++) {
       latest[i * 3] = packed[i * 4]
       latest[i * 3 + 1] = packed[i * 4 + 1]
@@ -376,6 +413,20 @@ function checkInput(input: GpuLayoutInput): void {
   if (!settings.every(usable) || !input.positions.every(usable) || !input.radii.every(fits)) {
     throw new Error('gpu layout: the input has a number that is missing or too large')
   }
+}
+
+/** Returns a distance from the origin that no node of a sound settle gets to. */
+function furthest({ positions, radii, distanceMax, linkDist, charge }: GpuLayoutInput): number {
+  const start = positions.reduce((most, at) => Math.max(most, Math.abs(at)), 0)
+  const widest = radii.reduce((most, radius) => Math.max(most, radius), 0)
+  const row = radii.length * (distanceMax + linkDist + 2 * widest)
+  return 10 * start + row + 1e4 * Math.abs(charge)
+}
+
+/** Returns whether every number is finite and no further from zero than the limit. */
+function allWithin(values: Float32Array, limit: number): boolean {
+  for (let i = 0; i < values.length; i++) if (!(Math.abs(values[i]) <= limit)) return false
+  return true
 }
 
 /** Rounds a node count to whole workgroups, within the given minimum and the largest step. */

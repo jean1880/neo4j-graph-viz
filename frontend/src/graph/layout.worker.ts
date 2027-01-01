@@ -47,6 +47,7 @@ interface StartMessage {
   settings: LayoutSettings
   /** Run every tick at once and post a single result — the reduced-motion path. */
   immediate: boolean
+  run: number
 }
 
 type InMessage = StartMessage | { type: 'stop' }
@@ -75,6 +76,7 @@ const ctx = self as unknown as DedicatedWorkerGlobalScope
 let sim: Simulation<WorkerNode> | null = null
 let nodes: WorkerNode[] = []
 let dims: 2 | 3 = 2
+let run = 0
 
 /** Ends whichever run is under way and frees what it held on the GPU. */
 function stop() {
@@ -93,7 +95,7 @@ function post(type: 'tick' | 'end') {
     out[i * 3 + 1] = nodes[i].y
     out[i * 3 + 2] = dims === 3 ? nodes[i].z : 0
   }
-  ctx.postMessage({ type, positions: out }, [out.buffer])
+  ctx.postMessage({ type, run, positions: out }, [out.buffer])
 }
 
 /**
@@ -117,12 +119,13 @@ let gpu: GpuLayout | null = null
 let created: Promise<GpuLayout | null> | null = null
 let generation = 0
 
-/** Settles the graph on the GPU in batches of ticks, or returns false when the CPU has to do it. */
-async function startGpu(msg: StartMessage, n: number): Promise<boolean> {
+/** Settles the graph on the GPU in batches of ticks, and returns null or the alpha from which the CPU has to go on. */
+async function startGpu(msg: StartMessage, n: number): Promise<number | null> {
   const mine = generation
+  let alpha = ALPHA
   gpu = await (created ??= GpuLayout.create())
-  if (mine !== generation) return true
-  if (!gpu?.available) return false
+  if (mine !== generation) return null
+  if (!gpu?.available) return alpha
 
   const tuning = TUNING[msg.dimensions]
   const { dist, settings } = msg
@@ -147,8 +150,9 @@ async function startGpu(msg: StartMessage, n: number): Promise<boolean> {
     for (let i = 0; i < schedule.length; i += batch) {
       const positions = await gpu.run(schedule.slice(i, i + batch))
       const last = i + batch >= schedule.length
-      if (!positions || mine !== generation) return true
-      ctx.postMessage({ type: last ? 'end' : 'tick', positions }, [positions.buffer])
+      if (!positions || mine !== generation) return null
+      ctx.postMessage({ type: last ? 'end' : 'tick', run, positions }, [positions.buffer])
+      if (!last) alpha = schedule[i + batch - 1]
       if (last) {
         const took = (performance.now() - t0).toFixed(0)
         console.info(
@@ -156,11 +160,12 @@ async function startGpu(msg: StartMessage, n: number): Promise<boolean> {
         )
       }
     }
-    return true
+    return null
   } catch (err) {
-    if (mine !== generation) return true
+    if (mine !== generation) return null
     console.warn('[gpu] layout failed, falling back to CPU', err)
-    return false
+    if (gpu.lastGood.length > 0) msg.positions.set(gpu.lastGood)
+    return alpha
   } finally {
     if (mine === generation) gpu.release()
   }
@@ -172,7 +177,7 @@ function usable(coordinate: number): number {
 }
 
 /** The d3 path — the fallback, and still the only path without WebGPU. */
-function startCpu(msg: StartMessage) {
+function startCpu(msg: StartMessage, alpha: number) {
   const n = msg.positions.length / 3
   dims = msg.dimensions
   const { dist, settings } = msg
@@ -234,13 +239,13 @@ function startCpu(msg: StartMessage) {
         ? forceZ<WorkerNode>(0).strength(settings.centreForce)
         : null,
     )
-    .alpha(ALPHA)
+    .alpha(alpha)
     .alphaDecay(ALPHA_DECAY)
     .alphaMin(ALPHA_MIN)
 
   if (msg.immediate) {
     sim.stop()
-    sim.tick(Math.ceil(Math.log(ALPHA_MIN / ALPHA) / Math.log(1 - ALPHA_DECAY)))
+    sim.tick(Math.ceil(Math.log(ALPHA_MIN / alpha) / Math.log(1 - ALPHA_DECAY)))
     post('end')
     stop()
     return
@@ -258,15 +263,16 @@ function startCpu(msg: StartMessage) {
 
 function start(msg: StartMessage) {
   stop()
+  run = msg.run
   const n = msg.positions.length / 3
   if (n < 2) {
-    ctx.postMessage({ type: 'end', positions: msg.positions }, [msg.positions.buffer])
+    ctx.postMessage({ type: 'end', run, positions: msg.positions }, [msg.positions.buffer])
     return
   }
   // The GPU attempt owns the buffers it is given, so the CPU fallback re-reads them from the
   // message — which is why `startGpu` must not transfer anything it might hand back.
-  void startGpu(msg, n).then((handled) => {
-    if (!handled) startCpu(msg)
+  void startGpu(msg, n).then((alpha) => {
+    if (alpha !== null) startCpu(msg, alpha)
   })
 }
 

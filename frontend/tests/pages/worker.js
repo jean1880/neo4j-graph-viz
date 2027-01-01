@@ -17,10 +17,21 @@ GPUBuffer.prototype.destroy = function () {
   destroy.call(this)
 }
 
+let goodResults = Infinity
+const { getMappedRange } = GPUBuffer.prototype
+/** Returns what the card wrote, or for positions only useless numbers once the good results are used up. */
+GPUBuffer.prototype.getMappedRange = function () {
+  const range = getMappedRange.call(this)
+  if (this.size === 16 || goodResults-- > 0) return range
+  return new Float32Array(this.size / 4).fill(NaN).buffer
+}
+
 self.addEventListener('message', (event) => {
-  if (event.data.type !== 'count') return
+  const { type } = event.data
+  if (type !== 'count' && type !== 'spoil') return
   event.stopImmediatePropagation()
-  self.postMessage({ type: 'count', made, live: live.size })
+  if (type === 'spoil') goodResults = event.data.goodResults
+  else self.postMessage({ type: 'count', made, live: live.size })
 })
 
 await import('/src/graph/layout.worker.ts')

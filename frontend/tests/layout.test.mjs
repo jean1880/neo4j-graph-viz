@@ -120,10 +120,29 @@ function settled(found, { dimensions }) {
   within('last move', found.lastMove, 1e-6, 20)
 }
 
-/** Asserts that a worker ended with every node in place and no buffers left. */
-function finished({ made, live, length, finite }) {
-  assert.deepEqual({ live, length, finite }, { live: 0, length: 3000, finite: true })
+/** Asserts that a worker ended with every node in place and no buffers left, and named its run in every result. */
+function finished({ made, live, length, finite, runs }) {
+  assert.deepEqual({ live, length, finite, runs }, { live: 0, length: 3000, finite: true, runs: [7] })
   assert.ok(made > 0)
+}
+
+/** Asserts that two groups pulled together from 1,000 on either side stayed between them. */
+function together({ finite, extent }) {
+  assert.ok(finite)
+  within('extent', extent, 0, 1100)
+}
+
+/** Asserts that a run failed for its positions, kept the good ones and did not spoil the next load. */
+function rejected({ failure, kept, next }) {
+  assert.match(String(failure), /diverged/)
+  assert.deepEqual({ kept, next }, { kept: true, next: null })
+}
+
+/** Asserts that a run gave up on a slow card soon and with usable positions. */
+function handedOver({ failure, steps, kept, finite }) {
+  assert.match(String(failure), /too slow/)
+  assert.deepEqual({ kept, finite }, { kept: 180_000, finite: true })
+  within('steps', steps.length, 10, 100)
 }
 
 const CASES = {
@@ -147,10 +166,26 @@ const CASES = {
   ],
   'a graph packed into a few places settles': ['settle', { nodes: 8000, clustered: true }, settled],
   'a graph packed into one place settles': ['settle', { nodes: 8000, coincident: true }, settled],
-  'a newer load replaces a run under way': [
-    'supersede', {}, (found) => {
-      assert.equal(found.old, null)
-      assert.equal(found.freshLength, 1500)
+  'a graph with more links than its springs can bear settles': ['dense', { nodes: 2000 }, together],
+  'a graph with more links than its springs can bear settles with the exact method': [
+    'dense', { nodes: 2000, exact: true }, together,
+  ],
+  'a position that is not a number is never returned': ['diverge', { nodes: 9000, spoiled: 'NaN' }, rejected],
+  'a position beyond all reach is never returned': ['diverge', { nodes: 9000, spoiled: '1e15' }, rejected],
+  'the exact method never returns a position that is not a number': [
+    'diverge', { nodes: 3000, spoiled: 'NaN', exact: true }, rejected,
+  ],
+  'a node alone in its cell does not push itself': [
+    'alone', {}, ({ lone, other }) => {
+      assert.equal(lone, 0)
+      within('other', other, 1e-3, 1e4)
+    },
+  ],
+  'a newer load replaces a run with a step on the card': [
+    'supersede', {}, ({ before, old, length, finite, apart }) => {
+      assert.deepEqual(before, { steps: 1, ended: false })
+      assert.deepEqual({ old, length, finite }, { old: null, length: 1500, finite: true })
+      within('apart', apart, 0, 1e-3)
     },
   ],
   'graphs of zero, one and two nodes stay whole': [
@@ -188,16 +223,16 @@ const CASES = {
   'one spoiled node leaves the others their forces': [
     'spoil', { nodes: 20000 }, ({ share }) => within('share', share, 0.95, 1.05),
   ],
-  'a graph beyond the binding limit is refused and freed': [
+  'a graph beyond the binding limit is refused': [
     'outgrow', { nodes: 20000, limits: { maxStorageBufferBindingSize: 300_000 } }, ({ failure, live }) => {
       assert.match(String(failure), /more than the device allows/)
       assert.equal(live, 0)
     },
   ],
   'a load that fails halfway through the tree frees what it made': [
-    'outgrow', { nodes: 20000, failAt: 13 }, ({ failure, live }) => {
+    'outgrow', { nodes: 20000, failAt: 13 }, ({ failure, made, live }) => {
       assert.match(String(failure), /out of memory/)
-      assert.equal(live, 0)
+      assert.deepEqual({ made, live }, { made: 13, live: 0 })
     },
   ],
   'a graph with too many nodes for one pass is refused': [
@@ -213,7 +248,10 @@ const CASES = {
     },
   ],
   'a released graph leaves nothing behind': [
-    'free', { nodes: 20000 }, ({ live, kept }) => assert.deepEqual({ live, kept }, { live: 0, kept: 0 }),
+    'free', { nodes: 20000 }, ({ made, live, kept }) => {
+      assert.deepEqual({ live, kept }, { live: 0, kept: 0 })
+      assert.ok(made > 0)
+    },
   ],
   'a failed start destroys its device': [
     'failCreate', {}, ({ created, destroyed }) => {
@@ -226,8 +264,41 @@ const CASES = {
   'the tree takes over above 15,000 nodes': [
     'choose', {}, ({ trees }) => assert.deepEqual(trees, { 15000: false, 15001: true }),
   ],
-  'the first step stays short on a slow card': [
+  'the first step covers only part of the nodes': [
     'choose', {}, ({ steps }) => assert.deepEqual(steps, { 15000: 4096, 15001: 8192 }),
+  ],
+  'tree steps shrink and the build goes alone on a slow card': [
+    'pace', { nodes: 60000, ticks: 3, build: 30, each: 0.01 }, ({ failure, steps }) => {
+      assert.equal(failure, null)
+      const builds = steps.filter((step) => step.built)
+      assert.deepEqual(builds.map(({ count }) => count), [8192, 0, 0])
+      const settled = steps.slice(5).filter((step) => !step.built)
+      within('longest step', Math.max(...settled.map(({ took }) => took)), 1, 16)
+      const covered = steps.reduce((sum, { count }) => sum + count, 0)
+      assert.equal(covered, 180_000)
+    },
+  ],
+  'tree steps stay large and keep the build on a card that is fast enough': [
+    'pace', { nodes: 60000, ticks: 3, build: 2, each: 0.0015 }, ({ failure, steps }) => {
+      assert.equal(failure, null)
+      assert.deepEqual(steps.filter(({ start }) => start === 0).map(({ built, count }) => [built, count]), Array(3).fill([true, 8192]))
+      assert.equal(steps.length, 24)
+    },
+  ],
+  'tree steps grow back after one slow step': [
+    'pace', { nodes: 60000, ticks: 2, build: 2, each: 0.0015, odd: { 2: 80 } }, ({ failure, steps }) => {
+      assert.equal(failure, null)
+      assert.deepEqual(steps.slice(2, 6).map(({ count }) => count), [8192, 768, 8192, 8192])
+    },
+  ],
+  'a card that is slow at the smallest step is left to the CPU': [
+    'pace', { nodes: 60000, ticks: 3, build: 30, each: 0.1 }, handedOver,
+  ],
+  'a card that is slow to build the tree is left to the CPU': [
+    'pace', { nodes: 60000, ticks: 20, build: 150, each: 0.0015 }, handedOver,
+  ],
+  'a card that is slow at comparing pairs is left to the CPU': [
+    'pace', { nodes: 15000, ticks: 3, each: 0.1, exact: true }, ({ failure }) => assert.match(String(failure), /too slow/),
   ],
   'a slow last slice does not shrink the steps': [
     'resize', { nodes: 5000, stepNodes: 4096, times: [4, 40] }, (found) => {
@@ -240,9 +311,21 @@ const CASES = {
   ],
   'the worker frees the card when it has finished': ['work', { nodes: 1000 }, finished],
   'the worker frees the card when it is stopped': ['work', { nodes: 1000, stop: true }, finished],
+  'the worker sends a single node straight back': [
+    'work', { nodes: 1 }, ({ length, finite, runs, results }) => {
+      assert.deepEqual({ length, finite, runs, results }, { length: 3, finite: true, runs: [7], results: 1 })
+    },
+  ],
   'the worker lays out on the CPU what the card refuses': [
-    'work', { nodes: 300, spoiled: 'NaN' }, ({ length, finite, live }) => {
-      assert.deepEqual({ length, finite, live }, { length: 900, finite: true, live: 0 })
+    'work', { nodes: 300, spoiled: 'NaN' }, ({ length, finite, live, runs }) => {
+      assert.deepEqual({ length, finite, live, runs }, { length: 900, finite: true, live: 0, runs: [7] })
+    },
+  ],
+  'the worker goes on from the last good positions when the card returns useless ones': [
+    'work', { nodes: 1000, linked: true, goodResults: 3 }, (found) => {
+      finished(found)
+      within('share of the way from the start', found.fromGood / found.fromStart, 0, 0.5)
+      within('results', found.results, 70, 89)
     },
   ],
   'the worker lays out an infinite position on the CPU': [
@@ -268,6 +351,9 @@ const IN_3D = {
   'a node almost on top of a group stays near without repulsion': {},
   'the widest graph that is accepted stays finite': {},
   'one spoiled node leaves the others their forces': {},
+  'a graph with more links than its springs can bear settles': {},
+  'a graph with more links than its springs can bear settles with the exact method': {},
+  'a node alone in its cell does not push itself': {},
 }
 for (const [title, changes] of Object.entries(IN_3D)) {
   const [name, options, check] = CASES[title]

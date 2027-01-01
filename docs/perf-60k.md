@@ -238,6 +238,18 @@ needs far less of it.
 **The work is split into steps** so that other programs get the card in between. Each step is timed on
 the card where the browser allows it, by the clock otherwise, and the next is sized to take about 4 ms.
 
+Tree steps keep at least 8 192 nodes while those take up to 16 ms, one frame at 60 Hz. An integrated Intel
+GPU needs 4 to 6 ms for them, 14 ms at worst, and would only lose time with shorter ones. Above 16 ms the
+steps shrink, to 256 nodes if need be, and the tree is built in a step of its own. When ten steps that
+cannot get any shorter have been slow (256 nodes over 16 ms, or the build over 100 ms), the CPU goes on
+from the last positions: 256 nodes in 16 ms is about nine times slower than d3 in the worker.
+
+**The CPU also takes over when positions come back useless**, which means not a number or further out than
+all nodes in a row could push each other. To keep a dense graph from getting there, a node whose links
+together would throw it far past its neighbours takes only a share of their pull. All links pull at once
+here, where d3 applies them one after the other. Below a summed link strength of 2 nothing changes; the
+spread-out 60 000-node graph of the force test peaks at 0.7 with the default settings.
+
 Two traps. Sizing the steps by the clock shrank them whenever the computer was busy, and a million
 nodes went from 15 seconds to more than 90. And an old sort is worse than none: when a dense graph bursts apart
 in its first ticks, sorting every fourth tick took 14 s at 60 000 nodes. Sorting as soon as the order

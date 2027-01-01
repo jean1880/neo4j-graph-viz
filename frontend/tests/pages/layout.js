@@ -115,14 +115,63 @@ async function compareForces(gpu, { nodes, clustered, exact, firstStep, dimensio
   }
 }
 
+/** Returns the alphas of a whole settle. */
+function schedule() {
+  const alphas = []
+  for (let alpha = ALPHA; alpha > 0.006; alpha *= 1 - 0.045) alphas.push(alpha)
+  return alphas
+}
+
+/** Settles two groups in which every node is linked to all of the other group, with no other force. */
+async function dense(gpu, { nodes, exact, dimensions = 2 }) {
+  const half = nodes / 2
+  const random = generator(7)
+  const positions = new Float32Array(nodes * 3)
+  const links = new Int32Array(half * half * 2)
+  for (let i = 0; i < nodes; i++) {
+    positions[i * 3] = i < half ? -1000 : 1000
+    for (let axis = 1; axis < dimensions; axis++) positions[i * 3 + axis] = (random() - 0.5) * 200
+  }
+  for (let e = 0; e < half * half; e++) links.set([Math.floor(e / half), half + (e % half)], e * 2)
+  const radii = new Float32Array(nodes)
+  const none = { charge: 0, linkDist: 0, centre: 0, distanceMax: 0 }
+  gpu.exactLimit = exact ? Infinity : 0
+  gpu.load({ positions, radii, links, dimensions, dist: 0, linkStrength: 0.35, ...none })
+  const found = await gpu.run(schedule())
+  return { finite: found.every(Number.isFinite), extent: extentOf(found) }
+}
+
+/** Spoils one node on the card between two runs and returns how the second fails and what is kept. */
+async function diverge(gpu, { nodes, spoiled, exact, dimensions }) {
+  gpu.exactLimit = exact ? Infinity : 0
+  gpu.load(withoutLinks(nodes, dimensions))
+  const good = await gpu.run([ALPHA])
+  gpu.device.queue.writeBuffer(gpu.pos, 0, new Float32Array([Number(spoiled), 0, 0, 0]))
+  const failure = await failureOf(() => gpu.run([ALPHA]))
+  const kept = gpu.lastGood?.every((at, k) => at === good[k])
+  gpu.load(withoutLinks(nodes, dimensions))
+  return { failure, kept, next: await failureOf(() => gpu.run([ALPHA])) }
+}
+
+/** Runs one tick on 32 nodes close together and one far from them, and returns how far that one moves. */
+async function alone(gpu, { dimensions }) {
+  const graph = withoutLinks(33, dimensions)
+  graph.positions.set(graph.positions.map((at) => at / 100))
+  graph.positions.set([5000, 0, 0], 32 * 3)
+  gpu.exactLimit = 0
+  gpu.load(graph)
+  const moved = await gpu.run([ALPHA])
+  const travel = (i) => Math.hypot(...[0, 1, 2].map((axis) => moved[i * 3 + axis] - graph.positions[i * 3 + axis]))
+  return { lone: travel(32), other: travel(0) }
+}
+
 /** Settles a graph through the whole cooling schedule and measures the result. */
 async function settle(gpu, { nodes, clustered, coincident, dimensions }) {
   const graph = coincident ? withoutLinks(nodes, dimensions) : makeGraph(nodes, clustered, dimensions)
   if (coincident) graph.positions.fill(0)
   gpu.exactLimit = 0
   gpu.load(graph)
-  const alphas = []
-  for (let alpha = ALPHA; alpha > 0.006; alpha *= 1 - 0.045) alphas.push(alpha)
+  const alphas = schedule()
   let positions = graph.positions
   let previous = positions
   for (let i = 0; i < alphas.length; i += 4) {
@@ -141,14 +190,30 @@ async function settle(gpu, { nodes, clustered, coincident, dimensions }) {
   return { finite: positions.every(Number.isFinite), extent, depth, lastMove }
 }
 
-/** Starts a second load while a run is under way and returns both results. */
+/** Loads a second graph while a step of the first is on the card, and compares its result with an undisturbed run. */
 async function supersede(gpu) {
+  const { queue } = gpu.device
   gpu.exactLimit = 0
+  gpu.load(makeGraph(500, false))
+  const calm = await gpu.run([ALPHA])
   gpu.load(makeGraph(20000, false))
-  const old = gpu.run([ALPHA, ALPHA, ALPHA, ALPHA])
+  let steps = 0
+  let ended = false
+  const submitted = new Promise((resolve) => {
+    queue.submit = (commands) => {
+      steps++
+      GPUQueue.prototype.submit.call(queue, commands)
+      resolve()
+    }
+  })
+  const old = gpu.run([ALPHA, ALPHA, ALPHA, ALPHA]).finally(() => (ended = true))
+  await submitted
+  const before = { steps, ended }
+  delete queue.submit
   gpu.load(makeGraph(500, false))
   const fresh = await gpu.run([ALPHA])
-  return { old: await old, freshLength: fresh?.length }
+  const apart = extentOf(fresh.map((at, k) => at - calm[k]))
+  return { before, old: await old, length: fresh.length, finite: fresh.every(Number.isFinite), apart }
 }
 
 /** Builds an evenly spread graph that only repels and collides. */
@@ -233,6 +298,19 @@ async function widest(gpu, { nodes, dimensions }) {
   return { extent: extentOf(await gpu.run([ALPHA, ALPHA])) }
 }
 
+/** Returns the positions on the card as they are, four numbers per node. */
+async function copyPositions({ device, pos }) {
+  const usage = GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+  const staging = device.createBuffer({ size: pos.size, usage })
+  const encoder = device.createCommandEncoder()
+  encoder.copyBufferToBuffer(pos, 0, staging, 0, pos.size)
+  device.queue.submit([encoder.finish()])
+  await staging.mapAsync(GPUMapMode.READ)
+  const copied = new Float32Array(staging.getMappedRange()).slice()
+  staging.destroy()
+  return copied
+}
+
 /** Spoils one node on the card and returns how much the others still move, as a share of a clean run. */
 async function spoil(gpu, { nodes, dimensions }) {
   const moves = []
@@ -241,9 +319,13 @@ async function spoil(gpu, { nodes, dimensions }) {
     gpu.exactLimit = 0
     gpu.load(graph)
     if (spoiled) gpu.device.queue.writeBuffer(gpu.pos, 0, new Float32Array([NaN, NaN, NaN, 0]))
-    const moved = await gpu.run([ALPHA])
+    gpu.tree.reorder(gpu.latest)
+    await gpu.tick(ALPHA, gpu.epoch)
+    const moved = await copyPositions(gpu)
     let sum = 0
-    for (let k = 3; k < moved.length; k++) sum += Math.abs(moved[k] - graph.positions[k])
+    for (let k = 4; k < moved.length; k++) {
+      if (k % 4 < 3) sum += Math.abs(moved[k] - graph.positions[Math.floor(k / 4) * 3 + (k % 4)])
+    }
     moves.push(sum)
   }
   return { share: moves[1] / moves[0] }
@@ -265,7 +347,7 @@ async function countBuffers(gpu, call, failAt) {
     return buffer
   }
   try {
-    return { ...(await call()), live: live.size }
+    return { ...(await call()), made, live: live.size }
   } finally {
     delete device.createBuffer
   }
@@ -343,7 +425,7 @@ async function loadWhenLost() {
   return { failure: await failureOf(() => gpu.load(withoutLinks(100))) }
 }
 
-/** Returns which sizes the layout gives to the tree when left to itself, and how large their first step is. */
+/** Returns which sizes the layout gives to the tree when left to itself, and how many nodes the first step it runs covers. */
 async function choose() {
   const gpu = await createLayout()
   const trees = {}
@@ -351,10 +433,50 @@ async function choose() {
   for (const nodes of [15_000, 15_001]) {
     gpu.load(withoutLinks(nodes))
     trees[nodes] = gpu.tree !== null
-    steps[nodes] = gpu.stepNodes
+    const { submitStep } = gpu
+    gpu.submitStep = function (alpha, start, count) {
+      steps[nodes] ??= count
+      submitStep.call(this, alpha, start, count)
+    }
+    await gpu.run([ALPHA])
+    delete gpu.submitStep
   }
   gpu.destroy()
   return { trees, steps }
+}
+
+/** Runs ticks on a card that pretends to need the given times for the tree, for each node and for one odd step. */
+async function pace(gpu, { nodes, ticks, build, each, odd = {}, exact }) {
+  gpu.exactLimit = exact ? Infinity : 0
+  gpu.load(withoutLinks(nodes))
+  const steps = []
+  const { tree } = gpu
+  if (tree) {
+    const { encodeBuild } = tree
+    tree.encodeBuild = function (pass) {
+      steps.push({ built: true })
+      encodeBuild.call(this, pass)
+    }
+  }
+  const { submitStep } = gpu
+  gpu.submitStep = function (alpha, start, count) {
+    const before = steps.length
+    submitStep.call(this, alpha, start, count)
+    const step = steps.length > before ? steps.pop() : { built: false }
+    const took = odd[steps.length] ?? (step.built ? build : 0) + count * each
+    steps.push({ ...step, start, count, took })
+  }
+  gpu.clock?.destroy()
+  gpu.clock = { encodeCopy() {}, destroy() {}, read: async () => steps.at(-1).took }
+  const { checkPace } = gpu
+  delete gpu.checkPace
+  try {
+    const failure = await failureOf(() => gpu.run(Array(ticks).fill(ALPHA)))
+    return { failure, steps, kept: gpu.lastGood?.length, finite: gpu.lastGood?.every(Number.isFinite) }
+  } finally {
+    delete gpu.submitStep
+    gpu.checkPace = checkPace
+  }
 }
 
 /** Runs one tick with pretended step times and returns the size of the next step. */
@@ -368,20 +490,35 @@ async function resize(gpu, { nodes, stepNodes, times }) {
   return { stepNodes: gpu.stepNodes, left: times.length }
 }
 
-/** Starts the real worker on a graph and returns its last positions and the buffers it still holds. */
-async function work(_, { nodes, spoiled, stop }) {
+/** Returns the mean distance between the same nodes in two layouts. */
+function meanMove(from, to) {
+  let sum = 0
+  for (let k = 0; k < to.length; k += 3) {
+    sum += Math.hypot(to[k] - from[k], to[k + 1] - from[k + 1], to[k + 2] - from[k + 2])
+  }
+  return sum / (to.length / 3)
+}
+
+/** Starts the real worker on a graph, which may get useless results after some good ones, and returns what it sent and still holds. */
+async function work(_, { nodes, spoiled, stop, goodResults, linked }) {
   const worker = new Worker('/tests/pages/worker.js', { type: 'module' })
   const waiting = new Map()
+  const sent = []
   const next = (type) => new Promise((resolve) => waiting.set(type, resolve))
-  worker.onmessage = ({ data }) => waiting.get(data.type)?.(data)
+  worker.onmessage = ({ data }) => {
+    if (data.positions) sent.push(data)
+    waiting.get(data.type)?.(data)
+  }
   worker.onerror = (event) => [...waiting.values()].forEach((done) => done({ error: event.message }))
   const { error } = await next('ready')
   if (error) throw new Error(error)
-  const { positions, radii, links, dimensions, dist } = withoutLinks(nodes)
+  const { positions, radii, links, dimensions, dist } = linked ? makeGraph(nodes, true) : withoutLinks(nodes)
   if (spoiled !== undefined) positions[0] = Number(spoiled)
+  if (goodResults !== undefined) worker.postMessage({ type: 'spoil', goodResults })
   const settings = { linkDistance: 1, repel: 1, linkForce: 0.3, centreForce: 0.01 }
   const done = next(stop ? 'tick' : 'end')
-  worker.postMessage({ type: 'start', positions, radii, links, dimensions, dist, settings, immediate: false })
+  const graph = { positions, radii, links, dimensions, dist }
+  worker.postMessage({ type: 'start', ...graph, settings, immediate: false, run: 7 })
   const last = await done
   if (stop) worker.postMessage({ type: 'stop' })
   await new Promise((resolve) => setTimeout(resolve, 200))
@@ -389,12 +526,28 @@ async function work(_, { nodes, spoiled, stop }) {
   worker.postMessage({ type: 'count' })
   const { made, live } = await counted
   worker.terminate()
-  return { made, live, length: last.positions.length, finite: last.positions.every(Number.isFinite) }
+  const found = {
+    made,
+    live,
+    length: last.positions.length,
+    finite: sent.every((result) => result.positions.every(Number.isFinite)),
+    runs: [...new Set(sent.map((result) => result.run))],
+    results: sent.length,
+  }
+  if (goodResults > 0) {
+    const [good, after] = [sent[goodResults - 1].positions, sent[goodResults].positions]
+    found.fromGood = meanMove(good, after)
+    found.fromStart = meanMove(positions, after)
+  }
+  return found
 }
 
 const jobs = {
   compareForces,
   settle,
+  dense,
+  diverge,
+  alone,
   supersede,
   tiny,
   burst,
@@ -408,6 +561,7 @@ const jobs = {
   failCreate,
   loadWhenLost,
   choose,
+  pace,
   resize,
   work,
 }
@@ -422,10 +576,11 @@ async function findAdapter() {
   return null
 }
 
-/** Creates a layout, or throws when it cannot start although there is an adapter. */
+/** Creates a layout that bears with a slow software adapter, or throws when it cannot start although there is an adapter. */
 async function createLayout() {
   const gpu = await GpuLayout.create()
   if (!gpu) throw new Error('there is an adapter, but the layout did not start')
+  gpu.checkPace = () => {}
   return gpu
 }
 

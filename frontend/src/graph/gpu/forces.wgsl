@@ -22,9 +22,15 @@ struct Params {
 @group(0) @binding(6) var<uniform> P: Params;
 
 const TILE: u32 = 256u;
+const MAX_STIFFNESS: f32 = 2.0;
 
 var<workgroup> tilePos: array<vec4<f32>, 256>;
 var<workgroup> tileRad: array<f32, 256>;
+
+// Share of its links' pull that a node takes, below one only when all of it would throw the node far past its neighbours.
+fn eased(stiffness: f32) -> f32 {
+  return MAX_STIFFNESS / max(stiffness, MAX_STIFFNESS);
+}
 
 // Adds the forces from the nodes between P.start and P.end to every node, and the links after the last range.
 @compute @workgroup_size(256)
@@ -95,14 +101,19 @@ fn forces(
 
   let start = adjOffset[i];
   let end = adjOffset[i + 1u];
+  var pull = vec3<f32>(0.0, 0.0, 0.0);
+  var stiffness = 0.0;
   for (var k: u32 = start; k < end; k = k + 1u) {
     var d = pos[adjTarget[k]].xyz - p;
     if (flat) {
       d.z = 0.0;
     }
     let l = max(length(d), 1e-6);
-    acc = acc + d * ((l - P.linkDist) / l * P.alpha * P.linkStrength * adjBias[k]);
+    let strength = P.alpha * P.linkStrength * adjBias[k];
+    pull = pull + d * ((l - P.linkDist) / l * strength);
+    stiffness = stiffness + strength;
   }
+  acc = acc + pull * eased(stiffness);
 
   if (P.centre > 0.0) {
     acc = acc - p * (P.centre * P.alpha);

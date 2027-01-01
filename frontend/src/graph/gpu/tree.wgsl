@@ -86,7 +86,10 @@ fn fraction(i: u32, step: u32) -> f32 {
 
 // Radius of the disc or ball that a number of nodes fills, as a share of one node's.
 fn filled(count: f32) -> f32 {
-  return select(sqrt(count), pow(max(count, 1e-6), 1.0 / 3.0), P.dims == 3u);
+  if (count <= 0.0) {
+    return 0.0;
+  }
+  return select(sqrt(count), pow(count, 1.0 / 3.0), P.dims == 3u);
 }
 
 // Place for one node of a clump within a unit disc or ball, different for each node and evenly spread.
@@ -233,14 +236,19 @@ fn treeForces(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let first = adjOffset[i];
   let last = adjOffset[i + 1u];
+  var pull = vec3<f32>(0.0, 0.0, 0.0);
+  var stiffness = 0.0;
   for (var k = first; k < last; k = k + 1u) {
     let other = adjTarget[k];
     let degree = f32(adjOffset[other + 1u] - adjOffset[other]);
     let share = degree / (degree + f32(last - first));
     let d = pos[other].xyz - p;
     let l = max(length(d), 1e-6);
-    acc = acc + d * ((l - P.linkDist) / l * P.alpha * P.linkStrength * share);
+    let strength = P.alpha * P.linkStrength * share;
+    pull = pull + d * ((l - P.linkDist) / l * strength);
+    stiffness = stiffness + strength;
   }
+  acc = acc + pull * eased(stiffness);
   if (P.centre > 0.0) {
     acc = acc - p * (P.centre * P.alpha);
   }
