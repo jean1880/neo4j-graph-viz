@@ -15,7 +15,7 @@ changed shape between runs.
 | 1 | Indexed edges — endpoints as indices, positions sampled in the shader | `linkSource`/`linkTarget` duplicate positions and are rewritten every frame (~4.3 MB/frame at 60k) | planned |
 | 3 | Split static colour from a 1-byte interaction-state attribute | a hover rewrites ~960 KB of RGBA to change a highlight | planned |
 | 4 | Sphere impostors in 3D | 96 tris/node × 60k = 5.8M triangles per frame | planned |
-| 5 | Edge LOD / subsampling by zoom | 180k alpha-blended lines is a fill-rate problem | planned |
+| 5 | Edge LOD / subsampling by zoom | not a problem at 180k, but the slowest part of a frame at a million | **done** |
 | 6 | Settle in a Web Worker | O(n log n) × ~100 ticks blocks the main thread for seconds | **done** |
 | 2b | WebGPU compute settle | the worker fixed responsiveness, not wall time | **done** |
 | 7 | Binary transport | the JSON reply is 19.5 MB, and cannot be read at all past about 1.6M nodes | **done** |
@@ -284,3 +284,47 @@ because a strict limit opens far more cells in a volume: the 2D limits cost the 
 much at 60 000 nodes. A cell pushes slightly less than one body at its centre would, by an amount that
 depends on its spread; in a plane that correction is exactly zero. And the nodes are sorted again
 sooner, because an ageing order costs more.
+
+## Done: a large graph draws a share of its links
+
+At a million links drawing is the slow part, unlike at 60 000 nodes: an overview frame took 472 to
+526 ms, and 21 to 29 ms with the links left out. The links also merged into solid pale sheets
+between the clusters.
+
+`frontend/src/graph/share.ts` puts the links in one fixed order and the zoom decides how many of them,
+from the front, are drawn. The overview draws 200 000 links, and every zoom level closer draws twice as
+many, which keeps the ink on the screen about level. A million links are all drawn from 2.3 levels in
+(five times closer). A graph with up to 200 000 visible links is drawn whole, in the order it arrived.
+
+- **The order** comes from a hash of the two node ids and the type, so it is the same on every load.
+  Each node gets its first link before any node gets a second, and the overview never draws fewer than
+  those first links. A node that has links therefore always shows one. A chain can still show gaps.
+- **A filter or search** orders only the links it leaves, so a small result is always drawn whole.
+- **The hovered and the selected node** have their links in a layer of their own, at every zoom.
+- **A note** in the corner gives the percentage drawn, because a missing line otherwise reads as
+  "not connected".
+
+Frame time in ms while dragging the map, 250 000 nodes and 1 000 000 links in 2D, 1920×1080. Integrated
+Intel graphics, headless Chrome 159 without a frame limit, renderer `ANGLE (Intel, Mesa Intel(R)
+Graphics (WCL), OpenGL ES 3.2)`, each frame read back so that the card has finished. Load 2 to 7.
+Each pair of numbers is the median of two alternating runs. "Off" is the code before this change.
+
+| Zoom levels in | Links drawn | Clusters far apart, off | on | Clusters, settled, off | on | Fixture, settled, off (one run) | on |
+|---|---|---|---|---|---|---|---|
+| 0 (overview) | 20% | 526, 472 | **142, 127** | 184, 187 | **54, 59** | 1422 | **416, 398** |
+| 1 | 40% | 645, 565 | **277, 262** | 431, 458 | **199, 213** | 3390 | **1572, 1515** |
+| 2 | 80% | 322, 268 | 231, 218 | 453, 465 | 350, 359 | 4189 | 3386, 3251 |
+| 3 | 100% | 194, 186 | 181, 180 | 297, 314 | 281, 301 | 3392 | 3257, 3807 |
+| 5 | 100% | 183, 173 | 177, 190 | 193, 203 | 178, 190 | 1292 | 1273, 1564 |
+
+From three levels in there is no gain, because everything is drawn. On the fixture the nodes cover the
+links in the overview, so only the time improves there, not the picture.
+
+At 25 000 and 60 000 nodes with three links each, in 2D and 3D, at three zooms, with a thicker line and
+with a node hovered, all 24 screenshots were byte-identical to those of the code before.
+
+Three traps. Every frame used to wrap the buffers in new objects, which makes deck.gl upload all of them
+again, so the same objects are now kept until a buffer changes. deck.gl shifts the depth of each layer
+by its place in the list, so an empty extra layer changed 3D pictures; the layer for highlighted links
+exists only while it has links. And a slow page does not take every wheel step: set the zoom directly,
+or the two sides of a comparison show different views.
