@@ -4,6 +4,8 @@
 //! to name one, it has no default. Keeping the parsing together makes that easy to audit — and
 //! makes it obvious where a new knob belongs.
 
+use std::path::PathBuf;
+
 use anyhow::{Context, Result};
 use neo4rs::{ConfigBuilder, Graph};
 
@@ -35,6 +37,13 @@ pub fn layout_options_from_env() -> Result<LayoutOptions> {
             .parse()
             .context("GRAPH_LAYOUT_SEED must be a non-negative integer")?,
     })
+}
+
+/// Returns the file that keeps node positions across restarts, when `GRAPH_LAYOUT_FILE` names one.
+pub fn layout_file_from_env() -> Option<PathBuf> {
+    let path = config::env_or("GRAPH_LAYOUT_FILE", "");
+    let path = path.trim();
+    (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
 /// Pick the graph source from the environment.

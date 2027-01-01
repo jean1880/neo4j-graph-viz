@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde::Serialize;
 
-use crate::layout::{self, LayoutOptions};
+use crate::layout::{self, Arranged, Kept, LayoutOptions};
 
 #[derive(Debug, Serialize, Clone)]
 pub struct GraphNode {
@@ -144,22 +144,21 @@ impl GraphData {
         &self.link_ends
     }
 
-    /// Run the force layout and stamp the resulting coordinates onto every node.
-    ///
-    /// Separate from [`GraphData::new`] because it is the expensive step — seconds, not
-    /// milliseconds, at 25k nodes — and callers need to control when they pay for it.
-    pub fn apply_layout(&mut self, opts: &LayoutOptions, dimensions: u8) {
+    /// Lays the graph out around the `previous` layout, stamps every node and returns the layout to keep.
+    pub fn apply_layout(
+        &mut self,
+        opts: &LayoutOptions,
+        dimensions: u8,
+        previous: Option<&Kept>,
+    ) -> Kept {
         let edges = &self.link_ends;
         let started = std::time::Instant::now();
-        let n = self.nodes.len();
-        let positions: Vec<[f32; 3]> = if dimensions == 3 {
-            layout::compute_3d(n, edges, opts)
-        } else {
-            layout::compute(n, edges, opts)
-                .into_iter()
-                .map(|[x, y]| [x, y, 0.0])
-                .collect()
-        };
+        let ids: Vec<&str> = self.nodes.iter().map(|n| n.id.as_str()).collect();
+        let Arranged {
+            positions,
+            whole,
+            kept,
+        } = layout::arrange(&ids, edges, opts, dimensions, previous);
         for (node, p) in self.nodes.iter_mut().zip(positions) {
             node.x = p[0];
             node.y = p[1];
@@ -169,10 +168,11 @@ impl GraphData {
             nodes = self.nodes.len(),
             edges = edges.len(),
             dimensions,
-            iterations = opts.iterations,
+            whole,
             elapsed_ms = started.elapsed().as_millis(),
             "layout computed"
         );
+        kept
     }
 
     /// The node with `id`, plus its properties, or `None` when the graph does not hold it.

@@ -6,7 +6,10 @@ use std::sync::Arc;
 
 use axum::{
     extract::{Extension, Path, Query},
-    http::{header::CONTENT_TYPE, StatusCode},
+    http::{
+        header::{CONTENT_TYPE, RETRY_AFTER},
+        StatusCode,
+    },
     response::{IntoResponse, Response},
     Json,
 };
@@ -15,7 +18,7 @@ use crate::embed;
 use crate::graph::{self, GraphData};
 use crate::layout::{self, LayoutOptions};
 use crate::search;
-use crate::state::{cached_graph, AppState};
+use crate::state::{cached_graph, new_layout, AppState};
 
 /// Requested layout dimensionality. Anything but an explicit `3` means 2D, so a malformed
 /// parameter degrades to the cheaper layout rather than to a surprise.
@@ -42,7 +45,7 @@ async fn binary_reply(data: Arc<GraphData>, dims: u8) -> Response {
     }
 }
 
-/// `GET /api/graph[?format=binary][&refresh=1][&dims=3]`: the whole graph without node properties.
+/// `GET /api/graph[?format=binary][&refresh=1][&layout=new][&dims=3]`: the whole graph without node properties.
 pub async fn handler_graph(
     Extension(state): Extension<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
@@ -57,8 +60,20 @@ pub async fn handler_graph(
         Some("1" | "true")
     );
     let dims = dimensions_param(&params);
+    let found = match params.get("layout").map(String::as_str) {
+        None => cached_graph(&state, force, dims).await,
+        Some("new") => match new_layout(&state, dims).await {
+            Ok(found) => found,
+            Err(left) => {
+                let seconds = left.as_secs() + 1;
+                let wait = [(RETRY_AFTER, seconds.to_string())];
+                return (StatusCode::TOO_MANY_REQUESTS, wait, "too soon").into_response();
+            }
+        },
+        Some(_) => return (StatusCode::BAD_REQUEST, "unknown layout").into_response(),
+    };
 
-    match cached_graph(&state, force, dims).await {
+    match found {
         Some(data) if binary => binary_reply(data, dims).await,
         Some(data) => Json(data).into_response(),
         None => (StatusCode::BAD_GATEWAY, "graph fetch failed").into_response(),

@@ -16,10 +16,11 @@
 //! result depends on thread scheduling or float-accumulation order.
 
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
 /// Layout tuning. All of it is env-driven at the call site so a different graph shape can be
 /// dialled in without a rebuild.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LayoutOptions {
     /// Simulation ticks. More is tighter and slower; quality plateaus well before 1000.
     pub iterations: usize,
@@ -64,6 +65,11 @@ impl Rng {
     /// Uniform in `-1.0..1.0`.
     fn signed_unit(&mut self) -> f32 {
         (self.next() >> 11) as f32 / (1u64 << 52) as f32 * 2.0 - 1.0
+    }
+
+    /// Returns a number between -1 and 1 that is as often below zero as above.
+    fn balanced(&mut self) -> f32 {
+        (self.next() >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0
     }
 }
 
@@ -117,9 +123,25 @@ impl Csr {
 
 mod octree;
 mod quadtree;
+mod steady;
+mod store;
+
+pub use steady::{arrange, Arranged, Kept, Spot};
+pub use store::Layouts;
 
 use octree::OctTree;
 use quadtree::QuadTree;
+
+pub const SEED_STEP: u64 = 2;
+
+/// Returns the ideal link length for a graph of this many nodes.
+fn spacing(n: usize, scale: f32, dimensions: u8) -> f32 {
+    if dimensions == 3 {
+        (1_000_000_000.0f32 * scale.powi(3) / n as f32).cbrt()
+    } else {
+        (1_000_000.0f32 * scale * scale / n as f32).sqrt()
+    }
+}
 
 /// Lay the graph out and return one `[x, y]` per node, in node-index order.
 ///
@@ -137,8 +159,7 @@ pub fn compute(n: usize, edges: &[(u32, u32)], opts: &LayoutOptions) -> Vec<[f32
 
     // Ideal edge length. The area is nominal — only the ratio matters, since the client
     // zoom-to-fits whatever comes back.
-    let area = 1_000_000.0f32 * opts.scale * opts.scale;
-    let k = (area / n as f32).sqrt();
+    let k = spacing(n, opts.scale, 2);
     let k2 = k * k;
 
     // Seeded starting positions on a disc. A deterministic start is what makes the whole layout
@@ -222,8 +243,7 @@ pub fn compute_3d(n: usize, edges: &[(u32, u32)], opts: &LayoutOptions) -> Vec<[
 
     // Volume rather than area: spreading the same node count through three dimensions needs a
     // cube-root relationship for the ideal edge length, or the graph comes out far too dense.
-    let volume = 1_000_000_000.0f32 * opts.scale.powi(3);
-    let k = (volume / n as f32).cbrt();
+    let k = spacing(n, opts.scale, 3);
     let k2 = k * k;
 
     let mut rng = Rng(opts.seed | 1);
@@ -318,6 +338,22 @@ mod tests {
             },
         );
         assert_ne!(a, c);
+    }
+
+    /// Hashes the exact bits of all coordinates.
+    fn fingerprint<const D: usize>(positions: &[[f32; D]]) -> u32 {
+        positions.iter().flatten().fold(0x811C_9DC5, |hash, c| {
+            (hash ^ c.to_bits()).wrapping_mul(0x0100_0193)
+        })
+    }
+
+    #[test]
+    fn a_first_layout_never_changes() {
+        let edges: Vec<(u32, u32)> = (1..1000).map(|i| (i, i / 3)).collect();
+        let flat = compute(1000, &edges, &opts(60));
+        let deep = compute_3d(1000, &edges, &opts(60));
+        assert_eq!(fingerprint(&flat), 53_487_915);
+        assert_eq!(fingerprint(&deep), 3_132_902_686);
     }
 
     #[test]
