@@ -103,7 +103,6 @@ export class Tree {
   private readonly order: SpatialOrder
   private readonly orderBuffer: GPUBuffer
   private readonly counts: number[]
-  private readonly owned: GPUBuffer[] = []
   private readonly buildGroup: GPUBindGroup
   private readonly forceGroup: GPUBindGroup
   private readonly levelGroup: GPUBindGroup
@@ -112,6 +111,7 @@ export class Tree {
     private readonly pipelines: TreePipelines,
     private readonly n: number,
     graph: GraphBuffers,
+    reserve: (size: number, usage: GPUBufferUsageFlags) => GPUBuffer,
   ) {
     const { device } = pipelines
     const counts = [Math.ceil(n / LEAF)]
@@ -134,13 +134,13 @@ export class Tree {
 
     const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
     const uniform = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-    this.orderBuffer = this.reserve(n * 4, storage)
-    const sorted = this.reserve(n * 16, storage)
-    const cells = this.reserve(first * 16, storage)
-    const mass = this.reserve(first * 16, storage)
-    const boxes = this.reserve(first * 16, storage)
-    const level = this.reserve(steps.byteLength, uniform)
-    const levels = this.reserve(table.byteLength, uniform)
+    this.orderBuffer = reserve(n * 4, storage)
+    const sorted = reserve(n * 16, storage)
+    const cells = reserve(first * 16, storage)
+    const mass = reserve(first * 16, storage)
+    const boxes = reserve(first * 16, storage)
+    const level = reserve(steps.byteLength, uniform)
+    const levels = reserve(table.byteLength, uniform)
     device.queue.writeBuffer(level, 0, steps)
     device.queue.writeBuffer(levels, 0, table)
 
@@ -214,17 +214,5 @@ export class Tree {
     pass.setBindGroup(0, this.forceGroup)
     pass.setBindGroup(1, this.levelGroup, [0])
     pass.dispatchWorkgroups(Math.ceil(count / WORKGROUP))
-  }
-
-  /** Frees the tree's buffers. */
-  destroy(): void {
-    for (const buffer of this.owned) buffer.destroy()
-  }
-
-  /** Creates an empty buffer that is freed with the tree. */
-  private reserve(size: number, usage: GPUBufferUsageFlags): GPUBuffer {
-    const buffer = this.pipelines.device.createBuffer({ size, usage })
-    this.owned.push(buffer)
-    return buffer
   }
 }

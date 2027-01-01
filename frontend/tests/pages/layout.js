@@ -81,12 +81,13 @@ function exactForce(graph, degree, i) {
 }
 
 /** Returns the errors of one tick's forces on sampled nodes, as shares of the root mean square force. */
-async function compareForces(gpu, { nodes, clustered, exact }) {
+async function compareForces(gpu, { nodes, clustered, exact, firstStep }) {
   const graph = makeGraph(nodes, clustered)
   const degree = new Uint32Array(nodes)
   for (const end of graph.links) degree[end]++
   gpu.exactLimit = exact ? Infinity : 0
   gpu.load(graph)
+  if (firstStep) gpu.stepNodes = firstStep
   const moved = await gpu.run([ALPHA])
   const errors = []
   let errorSum = 0
@@ -111,8 +112,9 @@ async function compareForces(gpu, { nodes, clustered, exact }) {
 }
 
 /** Settles a graph through the whole cooling schedule and measures the result. */
-async function settle(gpu, { nodes, clustered }) {
-  const graph = makeGraph(nodes, clustered)
+async function settle(gpu, { nodes, clustered, coincident }) {
+  const graph = coincident ? withoutLinks(nodes) : makeGraph(nodes, clustered)
+  if (coincident) graph.positions.fill(0)
   gpu.exactLimit = 0
   gpu.load(graph)
   const alphas = []
@@ -146,27 +148,297 @@ async function supersede(gpu) {
   return { old: await old, freshLength: fresh?.length }
 }
 
-const jobs = { compareForces, settle, supersede }
+/** Builds an evenly spread graph that only repels and collides. */
+function withoutLinks(nodes) {
+  return { ...makeGraph(nodes, false), links: new Int32Array(0), centre: 0 }
+}
 
-/** Asks for a layout a few times, because a browser that just started may have no adapter yet. */
-async function createLayout() {
+/** Returns the largest distance from the origin, which is NaN when any coordinate is. */
+function extentOf(positions) {
+  return positions.reduce((most, at) => Math.max(most, Math.abs(at)), 0)
+}
+
+/** Returns the message a call throws or rejects with, or null when it succeeds. */
+async function failureOf(call) {
+  try {
+    await call()
+    return null
+  } catch (err) {
+    return String(err.message)
+  }
+}
+
+/** Runs two ticks on graphs of zero, one and two nodes with both methods. */
+async function tiny(gpu) {
+  const found = []
+  for (const exactLimit of [Infinity, 0]) {
+    for (const nodes of [0, 1, 2]) {
+      gpu.exactLimit = exactLimit
+      gpu.load(withoutLinks(nodes))
+      const positions = await gpu.run([ALPHA, ALPHA])
+      found.push({ nodes, length: positions.length, finite: positions.every(Number.isFinite) })
+    }
+  }
+  return { found }
+}
+
+/** Runs one tick on nodes that all start in one place. */
+async function burst(gpu, { nodes, distanceMax }) {
+  const graph = withoutLinks(nodes)
+  graph.positions.fill(0)
+  gpu.exactLimit = 0
+  gpu.load({ ...graph, distanceMax: distanceMax ?? graph.distanceMax })
+  const positions = await gpu.run([ALPHA])
+  const places = new Set()
+  for (let i = 0; i < nodes; i++) places.add(`${positions[i * 3]} ${positions[i * 3 + 1]}`)
+  return { extent: extentOf(positions), places: places.size }
+}
+
+/** Runs one tick on eight nodes in one place with a ninth barely beside them. */
+async function beside(gpu, { gap, distanceMax }) {
+  const graph = withoutLinks(10)
+  graph.positions.fill(0)
+  graph.positions[8 * 3] = gap
+  graph.positions[9 * 3] = 1000
+  gpu.exactLimit = 0
+  gpu.load({ ...graph, distanceMax })
+  return { extent: extentOf(await gpu.run([ALPHA])) }
+}
+
+/** Offers graphs with unusable numbers and returns what each load throws. */
+async function refuse(gpu, { nodes }) {
+  const failures = {}
+  for (const [name, value] of Object.entries({ nan: NaN, infinite: Infinity, huge: 2e19 })) {
+    for (const part of ['positions', 'radii']) {
+      const graph = withoutLinks(nodes)
+      graph[part][1] = value
+      failures[`${name} ${part}`] = await failureOf(() => gpu.load(graph))
+    }
+  }
+  failures['nan charge'] = await failureOf(() => gpu.load({ ...withoutLinks(nodes), charge: NaN }))
+  return { failures }
+}
+
+/** Runs one tick on a graph as wide as the input may be. */
+async function widest(gpu, { nodes }) {
+  const graph = withoutLinks(nodes)
+  gpu.exactLimit = 0
+  gpu.load({ ...graph, positions: graph.positions.map((at) => at * 1e9) })
+  return { extent: extentOf(await gpu.run([ALPHA, ALPHA])) }
+}
+
+/** Spoils one node on the card and returns how much the others still move, as a share of a clean run. */
+async function spoil(gpu, { nodes }) {
+  const moves = []
+  for (const spoiled of [false, true]) {
+    const graph = withoutLinks(nodes)
+    gpu.exactLimit = 0
+    gpu.load(graph)
+    if (spoiled) gpu.device.queue.writeBuffer(gpu.pos, 0, new Float32Array([NaN, NaN, NaN, 0]))
+    const moved = await gpu.run([ALPHA])
+    let sum = 0
+    for (let k = 3; k < moved.length; k++) sum += Math.abs(moved[k] - graph.positions[k])
+    moves.push(sum)
+  }
+  return { share: moves[1] / moves[0] }
+}
+
+/** Counts the buffers a layout creates and does not destroy in a call, and lets one of them fail if asked. */
+async function countBuffers(gpu, call, failAt) {
+  const { device } = gpu
+  const live = new Set()
+  let made = 0
+  device.createBuffer = (options) => {
+    if (++made === failAt) throw new Error('out of memory')
+    const buffer = GPUDevice.prototype.createBuffer.call(device, options)
+    live.add(buffer)
+    buffer.destroy = () => {
+      live.delete(buffer)
+      GPUBuffer.prototype.destroy.call(buffer)
+    }
+    return buffer
+  }
+  try {
+    return { ...(await call()), live: live.size }
+  } finally {
+    delete device.createBuffer
+  }
+}
+
+/** Loads a graph onto a device that is too small for it. */
+async function outgrow(gpu, { nodes, limits, failAt }) {
+  const { device } = gpu
+  const real = device.limits
+  const all = {
+    maxBufferSize: real.maxBufferSize,
+    maxStorageBufferBindingSize: real.maxStorageBufferBindingSize,
+    maxComputeWorkgroupsPerDimension: real.maxComputeWorkgroupsPerDimension,
+  }
+  Object.defineProperty(device, 'limits', { value: { ...all, ...limits }, configurable: true })
+  gpu.exactLimit = 0
+  try {
+    const load = async () => ({ failure: await failureOf(() => gpu.load(withoutLinks(nodes))) })
+    return await countBuffers(gpu, load, failAt)
+  } finally {
+    delete device.limits
+  }
+}
+
+/** Runs a graph whose buffers the device refuses only after the load has returned. */
+async function refusedLate(gpu, { nodes }) {
+  const { device } = gpu
+  device.createBuffer = ({ size, usage }) =>
+    GPUDevice.prototype.createBuffer.call(device, { size, usage: usage & ~GPUBufferUsage.STORAGE })
+  gpu.exactLimit = 0
+  const failure = await failureOf(async () => {
+    try {
+      gpu.load(withoutLinks(nodes))
+    } finally {
+      delete device.createBuffer
+    }
+    await gpu.run([ALPHA])
+  })
+  gpu.load(withoutLinks(nodes))
+  return { failure, next: await failureOf(() => gpu.run([ALPHA])) }
+}
+
+/** Frees a loaded graph and returns what the layout still holds. */
+async function free(gpu, { nodes }) {
+  gpu.exactLimit = 0
+  return countBuffers(gpu, async () => {
+    gpu.load(withoutLinks(nodes))
+    await gpu.run([ALPHA])
+    gpu.release()
+    return { kept: gpu.latest.length + gpu.n }
+  })
+}
+
+/** Lets one pipeline fail to compile and returns how many devices were destroyed. */
+async function failCreate() {
+  const { createComputePipelineAsync, destroy } = GPUDevice.prototype
+  let destroyed = 0
+  GPUDevice.prototype.createComputePipelineAsync = () => Promise.reject(new Error('refused'))
+  GPUDevice.prototype.destroy = function () {
+    destroyed++
+    destroy.call(this)
+  }
+  try {
+    return { created: (await GpuLayout.create()) !== null, destroyed }
+  } finally {
+    Object.assign(GPUDevice.prototype, { createComputePipelineAsync, destroy })
+  }
+}
+
+/** Loads a graph on a layout whose device is gone. */
+async function loadWhenLost() {
+  const gpu = await createLayout()
+  gpu.device.destroy()
+  await gpu.device.lost
+  return { failure: await failureOf(() => gpu.load(withoutLinks(100))) }
+}
+
+/** Returns which sizes the layout gives to the tree when left to itself. */
+async function choose() {
+  const gpu = await createLayout()
+  const trees = {}
+  for (const nodes of [15_000, 15_001]) {
+    gpu.load(withoutLinks(nodes))
+    trees[nodes] = gpu.tree !== null
+  }
+  gpu.destroy()
+  return { trees }
+}
+
+/** Runs one tick with pretended step times and returns the size of the next step. */
+async function resize(gpu, { nodes, stepNodes, times }) {
+  gpu.exactLimit = Infinity
+  gpu.load(withoutLinks(nodes))
+  gpu.clock?.destroy()
+  gpu.clock = { encodeCopy() {}, destroy() {}, read: async () => times.shift() }
+  gpu.stepNodes = stepNodes
+  await gpu.run([ALPHA])
+  return { stepNodes: gpu.stepNodes, left: times.length }
+}
+
+/** Starts the real worker on a graph and returns its last positions and the buffers it still holds. */
+async function work(_, { nodes, spoiled, stop }) {
+  const worker = new Worker('/tests/pages/worker.js', { type: 'module' })
+  const waiting = new Map()
+  const next = (type) => new Promise((resolve) => waiting.set(type, resolve))
+  worker.onmessage = ({ data }) => waiting.get(data.type)?.(data)
+  worker.onerror = (event) => [...waiting.values()].forEach((done) => done({ error: event.message }))
+  const { error } = await next('ready')
+  if (error) throw new Error(error)
+  const { positions, radii, links, dimensions, dist } = withoutLinks(nodes)
+  if (spoiled !== undefined) positions[0] = Number(spoiled)
+  const settings = { linkDistance: 1, repel: 1, linkForce: 0.3, centreForce: 0.01 }
+  const done = next(stop ? 'tick' : 'end')
+  worker.postMessage({ type: 'start', positions, radii, links, dimensions, dist, settings, immediate: false })
+  const last = await done
+  if (stop) worker.postMessage({ type: 'stop' })
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  const counted = next('count')
+  worker.postMessage({ type: 'count' })
+  const { made, live } = await counted
+  worker.terminate()
+  return { made, live, length: last.positions.length, finite: last.positions.every(Number.isFinite) }
+}
+
+const jobs = {
+  compareForces,
+  settle,
+  supersede,
+  tiny,
+  burst,
+  beside,
+  refuse,
+  widest,
+  spoil,
+  outgrow,
+  refusedLate,
+  free,
+  failCreate,
+  loadWhenLost,
+  choose,
+  resize,
+  work,
+}
+
+/** Waits for an adapter, because a browser that just started may have none yet. */
+async function findAdapter() {
   for (let attempt = 0; attempt < 5; attempt++) {
-    const gpu = await GpuLayout.create()
-    if (gpu) return gpu
+    const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' })
+    if (adapter) return adapter
     await new Promise((resolve) => setTimeout(resolve, 500))
   }
   return null
 }
 
+/** Creates a layout, or throws when it cannot start although there is an adapter. */
+async function createLayout() {
+  const gpu = await GpuLayout.create()
+  if (!gpu) throw new Error('there is an adapter, but the layout did not start')
+  return gpu
+}
+
+/** Runs one job and returns what it measured, or the error that stopped it. */
+async function attempt(gpu, name, options) {
+  const from = performance.now()
+  try {
+    return { ...(await jobs[name](gpu, options)), ms: performance.now() - from }
+  } catch (err) {
+    return { error: String(err?.stack ?? err) }
+  }
+}
+
 /** Runs the jobs the test asks for and posts each result back. */
 async function main() {
   const post = (body) => fetch('/result', { method: 'POST', body: JSON.stringify(body) })
+  if (!(await findAdapter())) return post({ missing: 'no WebGPU adapter' })
   const gpu = await createLayout()
-  if (!gpu) return post({ missing: 'no WebGPU adapter' })
-  const results = []
-  for (const [name, options] of await (await fetch('/jobs')).json()) {
-    const from = performance.now()
-    results.push({ ...(await jobs[name](gpu, options ?? {})), ms: performance.now() - from })
+  const results = {}
+  for (const [title, name, options] of await (await fetch('/jobs')).json()) {
+    results[title] = await attempt(gpu, name, options ?? {})
   }
   await post({ results })
 }

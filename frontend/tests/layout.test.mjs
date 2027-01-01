@@ -52,7 +52,11 @@ async function runJobs(browser, jobs) {
       req.on('data', (part) => (body += part))
       req.on('end', () => {
         res.end()
-        settle.resolve(JSON.parse(body))
+        try {
+          settle.resolve(JSON.parse(body))
+        } catch (err) {
+          settle.reject(err)
+        }
       })
       return
     }
@@ -92,37 +96,168 @@ async function runJobs(browser, jobs) {
   }
 }
 
+/** Asserts that a measurement is a real number within the limits; the page sends NaN as null. */
+function within(name, value, least, most) {
+  assert.ok(Number.isFinite(value) && value >= least && value <= most, `${name} ${value}`)
+}
+
+/** Asserts that forces differ from the reference by no more than the tree may. */
+function closeForces(found) {
+  within('rms', found.rms, 0, RMS_TOLERANCE)
+  within('p99', found.p99, 0, P99_TOLERANCE)
+}
+
+/** Asserts that forces match the reference. */
+function sameForces(found) {
+  within('rms', found.rms, 0, 0.001)
+}
+
+/** Asserts that a layout stayed finite, spread out and came to rest. */
+function settled(found) {
+  assert.ok(found.finite)
+  within('extent', found.extent, 10, 100_000)
+  within('last move', found.lastMove, 1e-6, 20)
+}
+
+/** Asserts that a worker ended with every node in place and no buffers left. */
+function finished({ made, live, length, finite }) {
+  assert.deepEqual({ live, length, finite }, { live: 0, length: 3000, finite: true })
+  assert.ok(made > 0)
+}
+
+const CASES = {
+  'the exact method agrees with the reference': [
+    'compareForces', { nodes: 40000, clustered: true, exact: true }, sameForces,
+  ],
+  'the exact method may split its work anywhere': [
+    'compareForces', { nodes: 3000, clustered: false, exact: true, firstStep: 1000 }, sameForces,
+  ],
+  '60,000 spread nodes get the forces of all pairs': [
+    'compareForces', { nodes: 60000, clustered: false }, closeForces,
+  ],
+  '60,000 clustered nodes get the forces of all pairs': [
+    'compareForces', { nodes: 60000, clustered: true }, closeForces,
+  ],
+  'the tree may split its work anywhere': [
+    'compareForces', { nodes: 3000, clustered: false, firstStep: 1000 }, closeForces,
+  ],
+  'a graph packed into a few places settles': ['settle', { nodes: 8000, clustered: true }, settled],
+  'a graph packed into one place settles': ['settle', { nodes: 8000, coincident: true }, settled],
+  'a newer load replaces a run under way': [
+    'supersede', {}, (found) => {
+      assert.equal(found.old, null)
+      assert.equal(found.freshLength, 1500)
+    },
+  ],
+  'graphs of zero, one and two nodes stay whole': [
+    'tiny', {}, ({ found }) => {
+      assert.deepEqual(found, [0, 1, 2, 0, 1, 2].map((nodes) => ({ nodes, length: nodes * 3, finite: true })))
+    },
+  ],
+  'nodes in one place part without bursting': [
+    'burst', { nodes: 20000 }, ({ extent, places }) => {
+      within('extent', extent, 100, 20_000)
+      within('places', places, 19_000, 20_000)
+    },
+  ],
+  'nodes in one place only collide when repulsion is off': [
+    'burst', { nodes: 20000, distanceMax: 0 }, ({ extent }) => within('extent', extent, 100, 3000),
+  ],
+  'a node almost on top of a group is not flung away': [
+    'beside', { gap: 1e-10, distanceMax: 480 }, ({ extent }) => within('extent', extent, 1000, 100_000),
+  ],
+  'a node on top of a group for all that counts stays finite': [
+    'beside', { gap: 2e-19,distanceMax: 480 }, ({ extent }) => within('extent', extent, 1000, 100_000),
+  ],
+  'a node almost on top of a group stays near without repulsion': [
+    'beside', { gap: 5e-7, distanceMax: 0 }, ({ extent }) => within('extent', extent, 1000, 2000),
+  ],
+  'unusable numbers are refused': [
+    'refuse', { nodes: 100 }, ({ failures }) => {
+      assert.equal(Object.keys(failures).length, 7)
+      for (const [name, failure] of Object.entries(failures)) assert.match(String(failure), /too large/, name)
+    },
+  ],
+  'the widest graph that is accepted stays finite': [
+    'widest', { nodes: 20000 }, ({ extent }) => within('extent', extent, 1e11, 1e13),
+  ],
+  'one spoiled node leaves the others their forces': [
+    'spoil', { nodes: 20000 }, ({ share }) => within('share', share, 0.95, 1.05),
+  ],
+  'a graph beyond the binding limit is refused and freed': [
+    'outgrow', { nodes: 20000, limits: { maxStorageBufferBindingSize: 300_000 } }, ({ failure, live }) => {
+      assert.match(String(failure), /more than the device allows/)
+      assert.equal(live, 0)
+    },
+  ],
+  'a load that fails halfway through the tree frees what it made': [
+    'outgrow', { nodes: 20000, failAt: 13 }, ({ failure, live }) => {
+      assert.match(String(failure), /out of memory/)
+      assert.equal(live, 0)
+    },
+  ],
+  'a graph with too many nodes for one pass is refused': [
+    'outgrow', { nodes: 20000, limits: { maxComputeWorkgroupsPerDimension: 50 } }, ({ failure, live }) => {
+      assert.match(String(failure), /more than one pass/)
+      assert.equal(live, 0)
+    },
+  ],
+  'work the device refuses later fails the run but not the next': [
+    'refusedLate', { nodes: 20000 }, ({ failure, next }) => {
+      assert.match(String(failure), /gpu layout/)
+      assert.equal(next, null)
+    },
+  ],
+  'a released graph leaves nothing behind': [
+    'free', { nodes: 20000 }, ({ live, kept }) => assert.deepEqual({ live, kept }, { live: 0, kept: 0 }),
+  ],
+  'a failed start destroys its device': [
+    'failCreate', {}, ({ created, destroyed }) => {
+      assert.deepEqual({ created, destroyed }, { created: false, destroyed: 1 })
+    },
+  ],
+  'a lost device refuses new graphs': [
+    'loadWhenLost', {}, ({ failure }) => assert.match(String(failure), /device lost/),
+  ],
+  'the tree takes over above 15,000 nodes': [
+    'choose', {}, ({ trees }) => assert.deepEqual(trees, { 15000: false, 15001: true }),
+  ],
+  'a slow last slice does not shrink the steps': [
+    'resize', { nodes: 5000, stepNodes: 4096, times: [4, 40] }, (found) => {
+      assert.equal(found.left, 0)
+      assert.equal(found.stepNodes, 4096)
+    },
+  ],
+  'a slow step over the whole graph shrinks the next': [
+    'resize', { nodes: 5000, stepNodes: 16384, times: [40] }, (found) => assert.equal(found.stepNodes, 512),
+  ],
+  'the worker frees the card when it has finished': ['work', { nodes: 1000 }, finished],
+  'the worker frees the card when it is stopped': ['work', { nodes: 1000, stop: true }, finished],
+  'the worker lays out on the CPU what the card refuses': [
+    'work', { nodes: 300, spoiled: 'NaN' }, ({ length, finite, live }) => {
+      assert.deepEqual({ length, finite, live }, { length: 900, finite: true, live: 0 })
+    },
+  ],
+  'the worker lays out an infinite position on the CPU': [
+    'work', { nodes: 300, spoiled: 'Infinity' }, ({ length, finite }) => {
+      assert.deepEqual({ length, finite }, { length: 900, finite: true })
+    },
+  ],
+}
+
 test('the browser layout', async (t) => {
   const browser = findBrowser()
   if (!browser) return t.skip('no Chrome or Chromium is installed')
-  const answer = await runJobs(browser, [
-    ['compareForces', { nodes: 40000, clustered: true, exact: true }],
-    ['compareForces', { nodes: 60000, clustered: false }],
-    ['compareForces', { nodes: 60000, clustered: true }],
-    ['settle', { nodes: 8000, clustered: true }],
-    ['supersede'],
-  ])
+  const jobs = Object.entries(CASES).map(([title, [name, options]]) => [title, name, options])
+  const answer = await runJobs(browser, jobs)
   if (answer.missing) return t.skip(answer.missing)
   assert.equal(answer.error, undefined)
-  const [control, spread, clustered, settled, replaced] = answer.results
   t.diagnostic(JSON.stringify(answer.results))
-
-  await t.test('the exact method agrees with the reference', () => {
-    assert.ok(control.rms < 0.001, `rms ${control.rms}`)
-  })
-  for (const [name, found] of Object.entries({ spread, clustered })) {
-    await t.test(`60,000 ${name} nodes get the forces of all pairs`, () => {
-      assert.ok(found.rms < RMS_TOLERANCE, `rms ${found.rms}`)
-      assert.ok(found.p99 < P99_TOLERANCE, `p99 ${found.p99}`)
+  for (const [title, [, , check]] of Object.entries(CASES)) {
+    await t.test(title, () => {
+      const found = answer.results[title]
+      assert.equal(found.error, undefined)
+      check(found)
     })
   }
-  await t.test('a graph packed into a few places settles', () => {
-    assert.ok(settled.finite)
-    assert.ok(settled.extent < 100_000, `extent ${settled.extent}`)
-    assert.ok(settled.lastMove < 20, `last move ${settled.lastMove}`)
-  })
-  await t.test('a newer load replaces a run under way', () => {
-    assert.equal(replaced.old, null)
-    assert.equal(replaced.freshLength, 1500)
-  })
 })

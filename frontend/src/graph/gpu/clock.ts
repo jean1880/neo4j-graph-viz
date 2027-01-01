@@ -32,7 +32,7 @@ export class StepClock {
       await this.staging.mapAsync(GPUMapMode.READ)
       const [from, to] = new BigUint64Array(this.staging.getMappedRange())
       this.staging.unmap()
-      return to > from ? Number(to - from) / 1e6 : null
+      return from > 0n && to >= from ? Number(to - from) / 1e6 : null
     } catch {
       return null
     }

@@ -3,12 +3,10 @@ import treeShader from './tree.wgsl?raw'
 import { StepClock } from './clock'
 import { createTreePipelines, Tree, type TreePipelines } from './tree'
 
-/** Layout inputs, in the flat form the kernel wants. */
+/** Layout inputs: packed xyz positions, one radius per node, and two node indices per link. */
 export interface GpuLayoutInput {
-  /** Packed xyz, three floats per node. */
   positions: Float32Array
   radii: Float32Array
-  /** Two node indices per link. */
   links: Int32Array
   dimensions: 2 | 3
   dist: number
@@ -30,6 +28,7 @@ const VELOCITY_DECAY = 0.6
 const COLLIDE_STRENGTH = 0.5
 
 const EXACT_LIMIT = 15_000
+const LARGEST_INPUT = 1e12
 
 /** The force settle on the GPU, split into short steps so that other programs keep the card. */
 export class GpuLayout {
@@ -50,6 +49,7 @@ export class GpuLayout {
   private clock: StepClock | null = null
   private stepNodes = MIN_TREE_NODES
   private latest = new Float32Array(0)
+  private config: GpuLayoutInput | null = null
   private tree: Tree | null = null
   private bindGroup: GPUBindGroup | null = null
   private pos: GPUBuffer | null = null
@@ -57,89 +57,109 @@ export class GpuLayout {
   private params: GPUBuffer | null = null
   private staging: GPUBuffer | null = null
   private owned: GPUBuffer[] = []
+  private uploaded: Promise<void> = Promise.resolve()
+  private failure: string | null = null
   private lost = false
 
-  /**
-   * Acquire a device and compile the kernel, or return `null`.
-   *
-   * Every failure mode here is a fallback, never an error: no `navigator.gpu`, no adapter, a
-   * device that refuses to come up, a shader that will not compile on this driver. A graph viewer
-   * that shows nothing because a compute shader failed is worse than one that lays out on a CPU.
-   */
+  /** Acquires a device and compiles the passes, or returns null when the CPU has to do the work. */
   static async create(): Promise<GpuLayout | null> {
+    let device: GPUDevice | null = null
     try {
       const gpu = (globalThis.navigator as Navigator | undefined)?.gpu
-      if (!gpu) return null
-      const adapter = await gpu.requestAdapter({ powerPreference: 'high-performance' })
+      const adapter = await gpu?.requestAdapter({ powerPreference: 'high-performance' })
       if (!adapter) return null
-      const timed = adapter.features.has('timestamp-query')
-      const device = await adapter.requestDevice({
-        requiredFeatures: timed ? ['timestamp-query'] : [],
+      const { maxBufferSize, maxStorageBufferBindingSize } = adapter.limits
+      device = await adapter.requestDevice({
+        requiredFeatures: adapter.features.has('timestamp-query') ? ['timestamp-query'] : [],
+        requiredLimits: { maxBufferSize, maxStorageBufferBindingSize },
       })
-
-      const module = device.createShaderModule({ code: shader + treeShader })
-      // Surfaced rather than swallowed: a shader that compiles with errors produces a silently
-      // motionless layout, which is indistinguishable from a settle that simply finished.
-      const info = await module.getCompilationInfo()
-      const errors = info.messages.filter((m) => m.type === 'error')
-      if (errors.length) {
-        console.warn('[gpu] shader failed to compile, falling back to CPU', errors)
-        device.destroy()
-        return null
-      }
-
-      // **An explicit bind group layout, not `layout: 'auto'`.**
-      //
-      // With `auto`, every pipeline derives its own layout from the bindings its entry point
-      // actually uses — and `integrate` touches only pos/vel/params. The two layouts are then
-      // incompatible, so binding one group and switching pipelines mid-pass is a validation
-      // error, and the offending dispatch is silently dropped. Declaring the layout once makes
-      // both pipelines share it, which is also what lets a single `setBindGroup` serve both.
-      const visibility = GPUShaderStage.COMPUTE
-      const bindGroupLayout = device.createBindGroupLayout({
-        entries: [
-          { binding: 0, visibility, buffer: { type: 'storage' } },
-          { binding: 1, visibility, buffer: { type: 'storage' } },
-          { binding: 2, visibility, buffer: { type: 'read-only-storage' } },
-          { binding: 3, visibility, buffer: { type: 'read-only-storage' } },
-          { binding: 4, visibility, buffer: { type: 'read-only-storage' } },
-          { binding: 5, visibility, buffer: { type: 'read-only-storage' } },
-          { binding: 6, visibility, buffer: { type: 'uniform' } },
-        ],
-      })
-      const layout = device.createPipelineLayout({ bindGroupLayouts: [bindGroupLayout] })
-      device.onuncapturederror = (e) => {
-        console.warn('[gpu] device error', (e as GPUUncapturedErrorEvent).error.message)
-      }
-      const pipelineOf = (entryPoint: string) =>
-        device.createComputePipelineAsync({ layout, compute: { module, entryPoint } })
-      const [forces, integrate, treePipelines] = await Promise.all([
-        pipelineOf('forces'),
-        pipelineOf('integrate'),
-        createTreePipelines(device, module),
-      ])
-      const pipelines = { forces, integrate, bindGroupLayout }
-      const self = new GpuLayout(device, pipelines, treePipelines)
-      device.lost.then(() => {
-        self.lost = true
-      })
-      return self
-    } catch {
+      return await GpuLayout.compile(device)
+    } catch (err) {
+      console.warn('[gpu] could not start, falling back to CPU', err)
+      device?.destroy()
       return null
     }
+  }
+
+  /** Compiles the passes, with one bind group layout for those that share a bind group. */
+  private static async compile(device: GPUDevice): Promise<GpuLayout> {
+    const module = device.createShaderModule({ code: shader + treeShader })
+    const info = await module.getCompilationInfo()
+    const error = info.messages.find((m) => m.type === 'error')
+    if (error) throw new Error(`gpu layout: line ${error.lineNum}: ${error.message}`)
+
+    const visibility = GPUShaderStage.COMPUTE
+    const bindGroupLayout = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility, buffer: { type: 'storage' } },
+        { binding: 1, visibility, buffer: { type: 'storage' } },
+        { binding: 2, visibility, buffer: { type: 'read-only-storage' } },
+        { binding: 3, visibility, buffer: { type: 'read-only-storage' } },
+        { binding: 4, visibility, buffer: { type: 'read-only-storage' } },
+        { binding: 5, visibility, buffer: { type: 'read-only-storage' } },
+        { binding: 6, visibility, buffer: { type: 'uniform' } },
+      ],
+    })
+    const layout = device.createPipelineLayout({ bindGroupLayouts: [bindGroupLayout] })
+    const pipelineOf = (entryPoint: string) =>
+      device.createComputePipelineAsync({ layout, compute: { module, entryPoint } })
+    const [forces, integrate, treePipelines] = await Promise.all([
+      pipelineOf('forces'),
+      pipelineOf('integrate'),
+      createTreePipelines(device, module),
+    ])
+    const self = new GpuLayout(device, { forces, integrate, bindGroupLayout }, treePipelines)
+    device.onuncapturederror = (e) => {
+      self.failure ??= (e as GPUUncapturedErrorEvent).error.message
+    }
+    device.lost.then(() => {
+      self.lost = true
+    })
+    return self
   }
 
   get available(): boolean {
     return !this.lost
   }
 
-  /** Upload a graph and reset velocities. Replaces whatever was loaded before. */
+  /** Replaces the loaded graph and resets velocities, or throws when the GPU cannot lay it out. */
   load(input: GpuLayoutInput): void {
     this.release()
+    this.failure = null
+    this.checkHealth()
+    checkInput(input)
+    const { device } = this
+    device.pushErrorScope('validation')
+    device.pushErrorScope('out-of-memory')
+    try {
+      this.upload(input)
+    } catch (err) {
+      this.release()
+      throw err
+    } finally {
+      const epoch = this.epoch
+      const scopes = [device.popErrorScope(), device.popErrorScope()]
+      this.uploaded = Promise.all(scopes).then(
+        (errors) => {
+          const error = errors.find((found) => found !== null)
+          if (error && epoch === this.epoch) this.failure = error.message
+        },
+        () => {},
+      )
+    }
+  }
+
+  /** Creates the buffers and bind groups of one graph. */
+  private upload(input: GpuLayoutInput): void {
     const { device } = this
     const n = input.positions.length / 3
     this.n = n
+    this.config = input
     this.longestStep = 0
+    if (n === 0) return
+    if (Math.ceil(n / WORKGROUP) > device.limits.maxComputeWorkgroupsPerDimension) {
+      throw new Error(`gpu layout: ${n} nodes are more than one pass can cover`)
+    }
     if (device.features.has('timestamp-query')) this.clock = new StepClock(device)
     this.stepNodes = wholeGroups(FIRST_STEP_PAIRS / n, WORKGROUP)
     this.latest = input.positions.slice()
@@ -155,23 +175,13 @@ export class GpuLayout {
 
     const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
     this.pos = this.make(packed, storage | GPUBufferUsage.COPY_SRC)
-    this.vel = this.make(new Float32Array(n * 4), storage)
+    this.vel = this.reserve(n * 16, storage)
     const radii = this.make(input.radii, storage)
     const off = this.make(offsets, storage)
     const tgt = this.make(targets, storage)
     const bs = this.make(bias, storage)
-
-    this.params = device.createBuffer({
-      size: PARAMS_BYTES,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    })
-    this.owned.push(this.params)
-
-    this.staging = device.createBuffer({
-      size: n * 16,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-    })
-    this.owned.push(this.staging)
+    this.params = this.reserve(PARAMS_BYTES, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST)
+    this.staging = this.reserve(n * 16, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ)
 
     this.bindGroup = device.createBindGroup({
       layout: this.pipelines.bindGroupLayout,
@@ -186,10 +196,9 @@ export class GpuLayout {
       ],
     })
 
-    this.config = input
     if (input.dimensions === 2 && n > this.exactLimit) {
       this.stepNodes = MIN_TREE_NODES
-      this.tree = new Tree(this.treePipelines, n, {
+      const graph = {
         pos: this.pos,
         vel: this.vel,
         radii,
@@ -197,16 +206,19 @@ export class GpuLayout {
         targets: tgt,
         bias: bs,
         params: this.params,
-      })
+      }
+      this.tree = new Tree(this.treePipelines, n, graph, (size, usage) => this.reserve(size, usage))
     }
   }
-
-  private config: GpuLayoutInput | null = null
 
   /** Runs one tick per alpha and returns the positions, or null when another load replaced it. */
   async run(alphas: number[]): Promise<Float32Array | null> {
     if (!this.config) throw new Error('gpu layout: run before load')
+    if (this.n === 0) return new Float32Array(0)
     const epoch = this.epoch
+    await this.uploaded
+    if (epoch !== this.epoch) return null
+    this.checkHealth()
     for (let i = 0; i < alphas.length; i++) {
       if (this.tree?.stale) {
         if (i > 0 && !(await this.readBack(epoch))) return null
@@ -215,6 +227,12 @@ export class GpuLayout {
       if (!(await this.tick(alphas[i], epoch))) return null
     }
     return (await this.readBack(epoch)) ? this.latest.slice() : null
+  }
+
+  /** Throws when the device is gone or has refused any of the work. */
+  private checkHealth(): void {
+    if (this.lost) throw new Error('gpu layout: device lost')
+    if (this.failure !== null) throw new Error(`gpu layout: ${this.failure}`)
   }
 
   /** Runs one tick in short steps and reports whether the load is still current. */
@@ -226,10 +244,10 @@ export class GpuLayout {
       const onCard = this.clock ? await this.clock.read() : null
       if (onCard === null) await this.device.queue.onSubmittedWorkDone()
       if (epoch !== this.epoch) return false
-      if (this.lost) throw new Error('gpu layout: device lost')
+      this.checkHealth()
       const took = onCard ?? performance.now() - from
       this.longestStep = Math.max(this.longestStep, took)
-      if (count === this.stepNodes || took > STEP_TARGET_MS) {
+      if (start === 0 || count === this.stepNodes) {
         const scale = Math.min(1.5, Math.max(0.1, STEP_TARGET_MS / Math.max(took, 0.1)))
         this.stepNodes = wholeGroups(count * scale, this.tree ? MIN_TREE_NODES : WORKGROUP)
       }
@@ -293,6 +311,7 @@ export class GpuLayout {
       throw err
     }
     if (epoch !== this.epoch) return false
+    this.checkHealth()
     const packed = new Float32Array(staging.getMappedRange())
     for (let i = 0; i < n; i++) {
       latest[i * 3] = packed[i * 4]
@@ -303,21 +322,22 @@ export class GpuLayout {
     return true
   }
 
-  /** Free every buffer for the loaded graph. The device and pipelines survive. */
+  /** Frees everything held for the loaded graph, but not the device and the pipelines. */
   release(): void {
     this.epoch++
-    this.tree?.destroy()
-    this.tree = null
     this.clock?.destroy()
     this.clock = null
     for (const b of this.owned) b.destroy()
     this.owned = []
+    this.tree = null
     this.bindGroup = null
     this.pos = null
     this.vel = null
     this.params = null
     this.staging = null
     this.config = null
+    this.latest = new Float32Array(0)
+    this.n = 0
   }
 
   destroy(): void {
@@ -325,16 +345,33 @@ export class GpuLayout {
     this.device.destroy()
   }
 
+  /** Creates a buffer that holds the given data and is freed with the graph. */
   private make(data: Float32Array | Uint32Array, usage: GPUBufferUsageFlags): GPUBuffer {
-    const buffer = this.device.createBuffer({
-      // WebGPU requires a multiple of 4; every array here is already 4-byte typed, but an empty
-      // one would be size 0, which is rejected.
-      size: Math.max(4, data.byteLength),
-      usage,
-    })
+    const buffer = this.reserve(data.byteLength, usage)
     this.device.queue.writeBuffer(buffer, 0, data as unknown as ArrayBufferView<ArrayBuffer>)
+    return buffer
+  }
+
+  /** Creates an empty buffer that is freed with the graph, or throws when it exceeds the device's limits. */
+  private reserve(size: number, usage: GPUBufferUsageFlags): GPUBuffer {
+    const { maxBufferSize, maxStorageBufferBindingSize } = this.device.limits
+    const bound = usage & GPUBufferUsage.STORAGE ? maxStorageBufferBindingSize : maxBufferSize
+    if (size > Math.min(bound, maxBufferSize)) {
+      throw new Error(`gpu layout: a buffer of ${size} bytes is more than the device allows`)
+    }
+    const buffer = this.device.createBuffer({ size, usage })
     this.owned.push(buffer)
     return buffer
+  }
+}
+
+/** Throws unless every number is finite and small enough for its square to be summed. */
+function checkInput(input: GpuLayoutInput): void {
+  const { charge, linkDist, linkStrength, centre, distanceMax } = input
+  const usable = (value: number) => Math.abs(value) <= LARGEST_INPUT
+  const settings = [charge, linkDist, linkStrength, centre, distanceMax]
+  if (!settings.every(usable) || !input.positions.every(usable) || !input.radii.every(usable)) {
+    throw new Error('gpu layout: the input has a number that is missing or too large')
   }
 }
 
@@ -344,13 +381,7 @@ function wholeGroups(nodes: number, least: number): number {
   return Math.min(MAX_STEP_NODES, Math.max(least, rounded))
 }
 
-/**
- * Undirected edge list → CSR adjacency, with d3's degree bias baked in per entry.
- *
- * d3 splits a link's correction between its endpoints by degree — the busier end moves less —
- * via `bias = deg(source) / (deg(source) + deg(target))`. Precomputing it here keeps the shader
- * free of any degree lookup.
- */
+/** Lists each node's links in one run, with the share of every correction that moves that node. */
 function buildCsr(links: Int32Array, n: number) {
   const m = links.length / 2
   const degree = new Uint32Array(n)
@@ -373,7 +404,6 @@ function buildCsr(links: Int32Array, n: number) {
     const ds = degree[s]
     const dt = degree[t]
     const sum = ds + dt || 1
-    // Each direction stores the bias to apply to *its own* endpoint.
     targets[cursor[s]] = t
     bias[cursor[s]] = dt / sum
     cursor[s]++

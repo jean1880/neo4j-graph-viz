@@ -76,7 +76,10 @@ let sim: Simulation<WorkerNode> | null = null
 let nodes: WorkerNode[] = []
 let dims: 2 | 3 = 2
 
+/** Ends whichever run is under way and frees what it held on the GPU. */
 function stop() {
+  generation++
+  gpu?.release()
   sim?.stop()
   sim = null
   nodes = []
@@ -109,32 +112,20 @@ function alphaSchedule(): number[] {
   return out
 }
 
-/**
- * The GPU path.
- *
- * Runs the same schedule in batches, posting positions after each batch so the layout animates
- * rather than appearing at the end. A batch is several ticks because the readback — not the
- * compute — is the synchronization point.
- *
- * Returns `false` when WebGPU is unavailable or the device fails mid-run, and the caller falls
- * through to d3. A device can be lost at any time (driver reset, tab backgrounded on some
- * platforms), so this is a runtime condition, not just a capability check.
- */
 const GPU_BATCH = 4
 let gpu: GpuLayout | null = null
-let gpuChecked = false
+let created: Promise<GpuLayout | null> | null = null
 let generation = 0
 
+/** Settles the graph on the GPU in batches of ticks, or returns false when the CPU has to do it. */
 async function startGpu(msg: StartMessage, n: number): Promise<boolean> {
-  if (!gpuChecked) {
-    gpuChecked = true
-    gpu = await GpuLayout.create()
-  }
-  if (!gpu || !gpu.available) return false
+  const mine = generation
+  gpu = await (created ??= GpuLayout.create())
+  if (mine !== generation) return true
+  if (!gpu?.available) return false
 
   const tuning = TUNING[msg.dimensions]
   const { dist, settings } = msg
-  const mine = ++generation
 
   try {
     gpu.load({
@@ -154,9 +145,6 @@ async function startGpu(msg: StartMessage, n: number): Promise<boolean> {
     const batch = msg.immediate ? schedule.length : GPU_BATCH
     const t0 = performance.now()
     for (let i = 0; i < schedule.length; i += batch) {
-      // A newer start (or a stop) supersedes this run; abandon it rather than posting positions
-      // for a graph that is no longer on screen.
-      if (mine !== generation) return true
       const positions = await gpu.run(schedule.slice(i, i + batch))
       const last = i + batch >= schedule.length
       if (!positions || mine !== generation) return true
@@ -173,7 +161,14 @@ async function startGpu(msg: StartMessage, n: number): Promise<boolean> {
     if (mine !== generation) return true
     console.warn('[gpu] layout failed, falling back to CPU', err)
     return false
+  } finally {
+    if (mine === generation) gpu.release()
   }
+}
+
+/** Returns a coordinate d3 can use, or NaN, for which d3 picks a place itself. */
+function usable(coordinate: number): number {
+  return Number.isFinite(coordinate) ? coordinate : NaN
 }
 
 /** The d3 path — the fallback, and still the only path without WebGPU. */
@@ -185,11 +180,11 @@ function startCpu(msg: StartMessage) {
 
   nodes = new Array(n)
   for (let i = 0; i < n; i++) {
-    const z = msg.positions[i * 3 + 2]
+    const z = usable(msg.positions[i * 3 + 2])
     nodes[i] = {
       index: i,
-      x: msg.positions[i * 3],
-      y: msg.positions[i * 3 + 1],
+      x: usable(msg.positions[i * 3]),
+      y: usable(msg.positions[i * 3 + 1]),
       // Entering 3D from a flat layout gives the z-axis nothing to work with — every node sits
       // on the same plane, so the forces have no asymmetry to amplify and the graph stays a
       // pancake. A small seed of depth is what lets it inflate.
@@ -277,8 +272,5 @@ function start(msg: StartMessage) {
 
 ctx.onmessage = (e: MessageEvent<InMessage>) => {
   if (e.data.type === 'start') start(e.data)
-  else {
-    generation++
-    stop()
-  }
+  else stop()
 }
