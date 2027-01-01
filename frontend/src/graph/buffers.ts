@@ -1,6 +1,18 @@
 import { rgbFor } from '../color'
 import type { GraphLink, GraphNode, SearchResponse } from '../types'
+import { mixedOrder, orderLinks } from './share'
 import { isDrawn, type DrawState } from './state'
+
+/** The links of the hovered and the selected node, in a layer that no zoom thins out. */
+export interface PinnedLinks {
+  count: number
+  source: Float32Array
+  target: Float32Array
+  colour: Uint8Array
+}
+
+/** The parts of the draw state that decide which links are on the canvas. */
+type LinkFilter = Pick<DrawState, 'selectedGroup' | 'hidden' | 'surviving'>
 
 /**
  * The GPU-facing representation of the graph.
@@ -42,6 +54,13 @@ export interface Buffers {
   linkColour: Uint8Array
   /** Index of each link's endpoints, so restyle passes never re-resolve ids. */
   linkEnds: Int32Array
+  drawnEnds: Int32Array
+  drawnLinks: number
+  baseLinks: number
+  linkTypes: string[]
+  mixedLinks: Uint32Array | null
+  linkFilter: LinkFilter | null
+  pinned: PinnedLinks
   /** `id` → buffer index, so camera moves and labels can read live positions. */
   idIndex: Map<string, number>
   /**
@@ -136,6 +155,16 @@ export function linkAlphaFor(edgeCount: number): number {
 
 const MATCH_RGB = [255, 210, 74] as const
 
+/** Makes room for a number of pinned links. */
+function pinnedLinks(count: number): PinnedLinks {
+  return {
+    count,
+    source: new Float32Array(count * 3),
+    target: new Float32Array(count * 3),
+    colour: new Uint8Array(count * 4),
+  }
+}
+
 /** Resolve a link end to a node id. */
 type LinkEnd = (end: string | GraphNode) => string
 
@@ -192,6 +221,13 @@ export function buildBuffers(
     linkTarget,
     linkColour: new Uint8Array(m * 4),
     linkEnds,
+    drawnEnds: Int32Array.from(linkEnds),
+    drawnLinks: m,
+    baseLinks: m,
+    linkTypes: links.map((link) => link.type),
+    mixedLinks: null,
+    linkFilter: null,
+    pinned: pinnedLinks(0),
     idIndex,
   }
   syncFromNodes(buf, nodes)
@@ -297,9 +333,15 @@ export function syncFromNodes(buf: Buffers, nodes: GraphNode[]): void {
     pos[i * 3 + 1] = Number.isFinite(y) ? y : 0
     pos[i * 3 + 2] = Number.isFinite(z) ? (z as number) : 0
   }
-  for (let j = 0; j < buf.m; j++) {
-    const s = buf.linkEnds[j * 2]
-    const t = buf.linkEnds[j * 2 + 1]
+  syncLinks(buf)
+}
+
+/** Copies the positions of both ends of every drawn link into the link buffers. */
+function syncLinks(buf: Buffers): void {
+  const pos = buf.positions
+  for (let j = 0; j < buf.drawnLinks; j++) {
+    const s = buf.drawnEnds[j * 2]
+    const t = buf.drawnEnds[j * 2 + 1]
     if (s >= 0) {
       buf.linkSource[j * 3] = pos[s * 3]
       buf.linkSource[j * 3 + 1] = pos[s * 3 + 1]
@@ -353,12 +395,50 @@ export function applyPositions(
   buf.baseEdgeScale = medianEdgeLength(nodes, links, buf.idIndex, linkEnd)
 }
 
+/** Puts the links that the filters leave into drawing order, unless the filters are unchanged. */
+function arrangeLinks(buf: Buffers, state: DrawState): void {
+  const { nodes, selectedGroup, hidden, surviving } = state
+  const last = buf.linkFilter
+  if (
+    last !== null &&
+    last.selectedGroup === selectedGroup &&
+    last.hidden === hidden &&
+    last.surviving === surviving
+  ) {
+    return
+  }
+  const shown = Uint8Array.from(nodes, (node) => (isDrawn(state, node) ? 1 : 0))
+  const ids = () => nodes.map((node) => node.id)
+  const mixed = () => (buf.mixedLinks ??= mixedOrder(ids(), buf.linkTypes, buf.linkEnds))
+  const { order, base } = orderLinks(buf.linkEnds, shown, mixed)
+  for (let j = 0; j < order.length; j++) {
+    buf.drawnEnds[j * 2] = buf.linkEnds[order[j] * 2]
+    buf.drawnEnds[j * 2 + 1] = buf.linkEnds[order[j] * 2 + 1]
+  }
+  buf.drawnLinks = order.length
+  buf.baseLinks = base
+  buf.linkFilter = { selectedGroup, hidden, surviving }
+  syncLinks(buf)
+}
+
+/** Moves the given links out of the shared layer into the pinned one. */
+function pinLinks(buf: Buffers, drawn: number[]): void {
+  buf.pinned = pinnedLinks(drawn.length)
+  const { source, target, colour } = buf.pinned
+  drawn.forEach((j, at) => {
+    source.set(buf.linkSource.subarray(j * 3, j * 3 + 3), at * 3)
+    target.set(buf.linkTarget.subarray(j * 3, j * 3 + 3), at * 3)
+    colour.set(buf.linkColour.subarray(j * 4, j * 4 + 4), at * 4)
+    buf.linkColour[j * 4 + 3] = 0
+  })
+}
+
 /**
  * Rewrite the colour and radius buffers from the current interaction state. One linear pass over
  * the nodes and one over the links — this is the *entire* per-interaction cost of the renderer.
  */
 export function restyle(buf: Buffers, state: DrawState): void {
-  const { nodes, focusId, focusNodeIds, term, dimensions } = state
+  const { nodes, focusId, selectedId, focusNodeIds, term, dimensions } = state
   const is3D = dimensions === 3
   const linkAlpha = linkAlphaFor(buf.m)
   const linkBase = is3D ? LINK_BASE_3D : LINK_BASE
@@ -389,17 +469,19 @@ export function restyle(buf: Buffers, state: DrawState): void {
     buf.colour[o + 3] = !drawn ? 0 : dimming && !focusNodeIds.has(node.id) ? DIM_ALPHA : 255
   }
 
-  const shown = (i: number) => i >= 0 && isDrawn(state, nodes[i])
+  arrangeLinks(buf, state)
+  const focus = focusId === null ? undefined : buf.idIndex.get(focusId)
+  const selected = selectedId === null ? undefined : buf.idIndex.get(selectedId)
+  const partial = buf.baseLinks < buf.drawnLinks
+  const pinned: number[] = []
 
-  for (let j = 0; j < buf.m; j++) {
-    const s = buf.linkEnds[j * 2]
-    const t = buf.linkEnds[j * 2 + 1]
+  for (let j = 0; j < buf.drawnLinks; j++) {
+    const s = buf.drawnEnds[j * 2]
+    const t = buf.drawnEnds[j * 2 + 1]
     const o = j * 4
-    if (!shown(s) || !shown(t)) {
-      buf.linkColour[o + 3] = 0
-      continue
-    }
-    if (focusId !== null && (nodes[s].id === focusId || nodes[t].id === focusId)) {
+    const focused = s === focus || t === focus
+    if (partial && (focused || s === selected || t === selected)) pinned.push(j)
+    if (focused) {
       buf.linkColour[o] = LINK_FOCUS[0]
       buf.linkColour[o + 1] = LINK_FOCUS[1]
       buf.linkColour[o + 2] = LINK_FOCUS[2]
@@ -411,4 +493,5 @@ export function restyle(buf: Buffers, state: DrawState): void {
       buf.linkColour[o + 3] = dimming ? LINK_DIM_ALPHA : linkAlpha
     }
   }
+  pinLinks(buf, pinned)
 }
