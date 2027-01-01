@@ -6,7 +6,7 @@ const LEAF = 8
 const MAX_LEVELS = 16
 const LEVEL_STRIDE = 256
 const MAX_INTERVAL = 4
-const STALE_GROWTH = 2
+const GROWTH = { 2: { fresh: 2, stale: 2 }, 3: { fresh: 1.2, stale: 1.5 } }
 
 /** The buffers of the loaded graph that the tree passes read and write. */
 export interface GraphBuffers {
@@ -15,7 +15,6 @@ export interface GraphBuffers {
   radii: GPUBuffer
   offsets: GPUBuffer
   targets: GPUBuffer
-  bias: GPUBuffer
   params: GPUBuffer
 }
 
@@ -56,8 +55,8 @@ export async function createTreePipelines(
     [1, 'storage'],
     [3, 'read-only-storage'],
     [4, 'read-only-storage'],
-    [5, 'read-only-storage'],
     [6, 'uniform'],
+    [7, 'read-only-storage'],
     [8, 'storage'],
     [9, 'storage'],
     [10, 'storage'],
@@ -90,7 +89,8 @@ function curveLength(order: Uint32Array, positions: Float32Array): number {
     const b = order[k] * 3
     const dx = positions[a] - positions[b]
     const dy = positions[a + 1] - positions[b + 1]
-    length += Math.sqrt(dx * dx + dy * dy)
+    const dz = positions[a + 2] - positions[b + 2]
+    length += Math.sqrt(dx * dx + dy * dy + dz * dz)
   }
   return length
 }
@@ -110,6 +110,7 @@ export class Tree {
   constructor(
     private readonly pipelines: TreePipelines,
     private readonly n: number,
+    private readonly dimensions: 2 | 3,
     graph: GraphBuffers,
     reserve: (size: number, usage: GPUBufferUsageFlags) => GPUBuffer,
   ) {
@@ -117,7 +118,7 @@ export class Tree {
     const counts = [Math.ceil(n / LEAF)]
     while (counts[counts.length - 1] > 1) counts.push(Math.ceil(counts[counts.length - 1] / 4))
     this.counts = counts
-    this.order = new SpatialOrder(n)
+    this.order = new SpatialOrder(n, dimensions)
 
     const table = new Uint32Array(4 + MAX_LEVELS * 4)
     const steps = new Uint32Array((counts.length * LEVEL_STRIDE) / 4)
@@ -138,7 +139,7 @@ export class Tree {
     const sorted = reserve(n * 16, storage)
     const cells = reserve(first * 16, storage)
     const mass = reserve(first * 16, storage)
-    const boxes = reserve(first * 16, storage)
+    const boxes = reserve(first * 32, storage)
     const level = reserve(steps.byteLength, uniform)
     const levels = reserve(table.byteLength, uniform)
     device.queue.writeBuffer(level, 0, steps)
@@ -164,8 +165,8 @@ export class Tree {
       [1, graph.vel],
       [3, graph.offsets],
       [4, graph.targets],
-      [5, graph.bias],
       [6, graph.params],
+      [7, this.orderBuffer],
       [8, sorted],
       [9, cells],
       [10, mass],
@@ -188,8 +189,10 @@ export class Tree {
   reorder(positions: Float32Array): void {
     const before = this.last ? curveLength(this.last, positions) : Infinity
     this.last = this.order.sort(positions)
-    const grown = before > curveLength(this.last, positions) * STALE_GROWTH
-    this.interval = grown ? 1 : Math.min(MAX_INTERVAL, this.interval * 2)
+    const growth = before / Math.max(curveLength(this.last, positions), Number.MIN_VALUE)
+    const { fresh, stale } = GROWTH[this.dimensions]
+    if (growth > stale) this.interval = 1
+    else if (growth <= fresh) this.interval = Math.min(MAX_INTERVAL, this.interval * 2)
     this.age = 0
     this.pipelines.device.queue.writeBuffer(this.orderBuffer, 0, this.last)
   }

@@ -112,9 +112,10 @@ function sameForces(found) {
   within('rms', found.rms, 0, 0.001)
 }
 
-/** Asserts that a layout stayed finite, spread out and came to rest. */
-function settled(found) {
+/** Asserts that a layout stayed finite, spread out in its own dimensions and came to rest. */
+function settled(found, { dimensions }) {
   assert.ok(found.finite)
+  assert.equal(found.depth > 1, dimensions === 3, `depth ${found.depth}`)
   within('extent', found.extent, 10, 100_000)
   within('last move', found.lastMove, 1e-6, 20)
 }
@@ -140,6 +141,9 @@ const CASES = {
   ],
   'the tree may split its work anywhere': [
     'compareForces', { nodes: 3000, clustered: false, firstStep: 1000 }, closeForces,
+  ],
+  'nodes of one size get the forces of all pairs': [
+    'compareForces', { nodes: 20000, clustered: true, radius: 5 }, closeForces,
   ],
   'a graph packed into a few places settles': ['settle', { nodes: 8000, clustered: true }, settled],
   'a graph packed into one place settles': ['settle', { nodes: 8000, coincident: true }, settled],
@@ -248,6 +252,28 @@ const CASES = {
   ],
 }
 
+const IN_3D = {
+  'the exact method agrees with the reference': { nodes: 20000 },
+  'the exact method may split its work anywhere': {},
+  '60,000 spread nodes get the forces of all pairs': {},
+  '60,000 clustered nodes get the forces of all pairs': {},
+  'the tree may split its work anywhere': {},
+  'nodes of one size get the forces of all pairs': {},
+  'a graph packed into a few places settles': { nodes: 3000 },
+  'a graph packed into one place settles': { nodes: 3000 },
+  'nodes in one place part without bursting': {},
+  'nodes in one place only collide when repulsion is off': {},
+  'a node almost on top of a group is not flung away': {},
+  'a node on top of a group for all that counts stays finite': {},
+  'a node almost on top of a group stays near without repulsion': {},
+  'the widest graph that is accepted stays finite': {},
+  'one spoiled node leaves the others their forces': {},
+}
+for (const [title, changes] of Object.entries(IN_3D)) {
+  const [name, options, check] = CASES[title]
+  CASES[`${title} in 3D`] = [name, { ...options, ...changes, dimensions: 3 }, check]
+}
+
 test('the browser layout', async (t) => {
   const browser = findBrowser()
   if (!browser) return t.skip('no Chrome or Chromium is installed')
@@ -256,11 +282,11 @@ test('the browser layout', async (t) => {
   if (answer.missing) return t.skip(answer.missing)
   assert.equal(answer.error, undefined)
   t.diagnostic(JSON.stringify(answer.results))
-  for (const [title, [, , check]] of Object.entries(CASES)) {
+  for (const [title, [, options, check]] of Object.entries(CASES)) {
     await t.test(title, () => {
       const found = answer.results[title]
       assert.equal(found.error, undefined)
-      check(found)
+      check(found, options)
     })
   }
 })

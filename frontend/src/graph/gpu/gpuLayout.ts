@@ -168,7 +168,8 @@ export class GpuLayout {
     for (let i = 0; i < n; i++) {
       packed[i * 4] = input.positions[i * 3]
       packed[i * 4 + 1] = input.positions[i * 3 + 1]
-      packed[i * 4 + 2] = input.dimensions === 3 ? input.positions[i * 3 + 2] : 0
+      if (input.dimensions === 2) this.latest[i * 3 + 2] = 0
+      packed[i * 4 + 2] = this.latest[i * 3 + 2]
     }
 
     const { offsets, targets, bias } = buildCsr(input.links, n)
@@ -196,7 +197,7 @@ export class GpuLayout {
       ],
     })
 
-    if (input.dimensions === 2 && n > this.exactLimit) {
+    if (n > this.exactLimit) {
       this.stepNodes = MIN_TREE_NODES
       const graph = {
         pos: this.pos,
@@ -204,10 +205,10 @@ export class GpuLayout {
         radii,
         offsets: off,
         targets: tgt,
-        bias: bs,
         params: this.params,
       }
-      this.tree = new Tree(this.treePipelines, n, graph, (size, usage) => this.reserve(size, usage))
+      const reserve = this.reserve.bind(this)
+      this.tree = new Tree(this.treePipelines, n, input.dimensions, graph, reserve)
     }
   }
 

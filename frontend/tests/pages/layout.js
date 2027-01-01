@@ -3,6 +3,7 @@ import { GpuLayout } from '/src/graph/gpu/gpuLayout.ts'
 const ALPHA = 0.35
 const DECAY = 0.6
 const COLLIDE = 0.5
+const TUNING = { 2: { side: 2000, divisor: 30, reach: 12 }, 3: { side: 800, divisor: 55, reach: 8 } }
 
 /** Returns a repeatable generator of numbers from 0 to 1. */
 function generator(seed) {
@@ -13,19 +14,21 @@ function generator(seed) {
   }
 }
 
-/** Builds a graph spread over a square, or with nine nodes in ten packed into six places. */
-export function makeGraph(n, clustered) {
+/** Builds a graph spread evenly, or with nine nodes in ten packed into six places. */
+export function makeGraph(n, clustered, dimensions = 2) {
   const random = generator(7)
+  const { side, divisor, reach } = TUNING[dimensions]
   const positions = new Float32Array(n * 3)
   const radii = new Float32Array(n)
   const links = new Int32Array(n * 6)
   for (let i = 0; i < n; i++) {
     const packed = clustered && random() < 0.9
     const place = Math.floor(random() * 6)
-    const angle = random() * 2 * Math.PI
-    const away = 4 * Math.sqrt(-2 * Math.log(1 - random()))
-    positions[i * 3] = packed ? 600 * Math.cos(place) + away * Math.cos(angle) : (random() - 0.5) * 2000
-    positions[i * 3 + 1] = packed ? 600 * Math.sin(place) + away * Math.sin(angle) : (random() - 0.5) * 2000
+    const centre = [0.3 * side * Math.cos(place), 0.3 * side * Math.sin(place), 0.1 * side * (place % 3)]
+    for (let axis = 0; axis < dimensions; axis++) {
+      const away = 4 * Math.sqrt(-2 * Math.log(1 - random())) * Math.cos(random() * 2 * Math.PI)
+      positions[i * 3 + axis] = packed ? centre[axis] + away : (random() - 0.5) * side
+    }
     radii[i] = random() < 0.01 ? 24 : 3 + random() * 5
   }
   for (let e = 0; e < n * 3; e++) {
@@ -36,53 +39,53 @@ export function makeGraph(n, clustered) {
     positions,
     radii,
     links,
-    dimensions: 2,
+    dimensions,
     dist: 40,
-    charge: -(40 * 40) / 30,
+    charge: -(40 * 40) / divisor,
     linkDist: 40,
     linkStrength: 0.3,
     centre: 0.01,
-    distanceMax: 480,
+    distanceMax: 40 * reach,
   }
 }
 
 /** Computes the force on one node from every other node and from its links. */
 function exactForce(graph, degree, i) {
   const { positions: p, radii, links } = graph
-  const x = p[i * 3]
-  const y = p[i * 3 + 1]
-  let fx = -x * graph.centre * ALPHA
-  let fy = -y * graph.centre * ALPHA
+  const [x, y, z] = p.subarray(i * 3, i * 3 + 3)
+  const force = [x, y, z].map((at) => -at * graph.centre * ALPHA)
   for (let j = 0; j < radii.length; j++) {
     if (j === i) continue
     const dx = x - p[j * 3]
     const dy = y - p[j * 3 + 1]
-    const l2 = dx * dx + dy * dy
+    const dz = z - p[j * 3 + 2]
+    const l2 = dx * dx + dy * dy + dz * dz
     if (l2 < 1e-6) continue
     let push = l2 < graph.distanceMax ** 2 ? -(graph.charge * ALPHA) / l2 : 0
     const reach = radii[i] + radii[j]
     if (l2 < reach * reach) push += (reach / Math.sqrt(l2) - 1) * COLLIDE
-    fx += dx * push
-    fy += dy * push
+    force[0] += dx * push
+    force[1] += dy * push
+    force[2] += dz * push
   }
   for (let e = 0; e < links.length; e += 2) {
+    if (links[e] !== i && links[e + 1] !== i) continue
     for (const [mine, other] of [[links[e], links[e + 1]], [links[e + 1], links[e]]]) {
       if (mine !== i) continue
-      const dx = p[other * 3] - x
-      const dy = p[other * 3 + 1] - y
-      const l = Math.max(Math.hypot(dx, dy), 1e-6)
+      const d = [0, 1, 2].map((axis) => p[other * 3 + axis] - p[i * 3 + axis])
+      const l = Math.max(Math.hypot(...d), 1e-6)
       const share = degree[other] / (degree[mine] + degree[other])
       const pull = ((l - graph.linkDist) / l) * ALPHA * graph.linkStrength * share
-      fx += dx * pull
-      fy += dy * pull
+      for (let axis = 0; axis < 3; axis++) force[axis] += d[axis] * pull
     }
   }
-  return [fx, fy]
+  return force
 }
 
 /** Returns the errors of one tick's forces on sampled nodes, as shares of the root mean square force. */
-async function compareForces(gpu, { nodes, clustered, exact, firstStep }) {
-  const graph = makeGraph(nodes, clustered)
+async function compareForces(gpu, { nodes, clustered, exact, firstStep, dimensions, radius }) {
+  const graph = makeGraph(nodes, clustered, dimensions)
+  if (radius) graph.radii.fill(radius)
   const degree = new Uint32Array(nodes)
   for (const end of graph.links) degree[end]++
   gpu.exactLimit = exact ? Infinity : 0
@@ -95,12 +98,13 @@ async function compareForces(gpu, { nodes, clustered, exact, firstStep }) {
   const samples = Math.min(1000, nodes)
   for (let s = 0; s < samples; s++) {
     const i = Math.floor((s * nodes) / samples)
-    const [fx, fy] = exactForce(graph, degree, i)
-    const ex = (moved[i * 3] - graph.positions[i * 3]) / DECAY - fx
-    const ey = (moved[i * 3 + 1] - graph.positions[i * 3 + 1]) / DECAY - fy
-    errorSum += ex * ex + ey * ey
-    forceSum += fx * fx + fy * fy
-    errors.push(Math.hypot(ex, ey))
+    const force = exactForce(graph, degree, i)
+    const error = Math.hypot(
+      ...force.map((f, axis) => (moved[i * 3 + axis] - graph.positions[i * 3 + axis]) / DECAY - f),
+    )
+    errorSum += error ** 2
+    forceSum += Math.hypot(...force) ** 2
+    errors.push(error)
   }
   errors.sort((a, b) => a - b)
   const typical = Math.sqrt(forceSum / samples)
@@ -112,8 +116,8 @@ async function compareForces(gpu, { nodes, clustered, exact, firstStep }) {
 }
 
 /** Settles a graph through the whole cooling schedule and measures the result. */
-async function settle(gpu, { nodes, clustered, coincident }) {
-  const graph = coincident ? withoutLinks(nodes) : makeGraph(nodes, clustered)
+async function settle(gpu, { nodes, clustered, coincident, dimensions }) {
+  const graph = coincident ? withoutLinks(nodes, dimensions) : makeGraph(nodes, clustered, dimensions)
   if (coincident) graph.positions.fill(0)
   gpu.exactLimit = 0
   gpu.load(graph)
@@ -125,17 +129,16 @@ async function settle(gpu, { nodes, clustered, coincident }) {
     previous = positions
     positions = await gpu.run(alphas.slice(i, i + 4))
   }
-  let finite = true
   let extent = 0
+  let depth = 0
   let lastMove = 0
   for (let i = 0; i < nodes; i++) {
-    const x = positions[i * 3]
-    const y = positions[i * 3 + 1]
-    finite &&= Number.isFinite(x) && Number.isFinite(y)
-    extent = Math.max(extent, Math.hypot(x, y))
-    lastMove += Math.hypot(x - previous[i * 3], y - previous[i * 3 + 1]) / nodes
+    const at = positions.subarray(i * 3, i * 3 + 3)
+    extent = Math.max(extent, Math.hypot(...at))
+    depth = Math.max(depth, Math.abs(at[2]))
+    lastMove += Math.hypot(...at.map((v, axis) => v - previous[i * 3 + axis])) / nodes
   }
-  return { finite, extent, lastMove, longestStep: gpu.longestStep }
+  return { finite: positions.every(Number.isFinite), extent, depth, lastMove }
 }
 
 /** Starts a second load while a run is under way and returns both results. */
@@ -149,8 +152,8 @@ async function supersede(gpu) {
 }
 
 /** Builds an evenly spread graph that only repels and collides. */
-function withoutLinks(nodes) {
-  return { ...makeGraph(nodes, false), links: new Int32Array(0), centre: 0 }
+function withoutLinks(nodes, dimensions) {
+  return { ...makeGraph(nodes, false, dimensions), links: new Int32Array(0), centre: 0 }
 }
 
 /** Returns the largest distance from the origin, which is NaN when any coordinate is. */
@@ -183,20 +186,20 @@ async function tiny(gpu) {
 }
 
 /** Runs one tick on nodes that all start in one place. */
-async function burst(gpu, { nodes, distanceMax }) {
-  const graph = withoutLinks(nodes)
+async function burst(gpu, { nodes, distanceMax, dimensions }) {
+  const graph = withoutLinks(nodes, dimensions)
   graph.positions.fill(0)
   gpu.exactLimit = 0
   gpu.load({ ...graph, distanceMax: distanceMax ?? graph.distanceMax })
   const positions = await gpu.run([ALPHA])
   const places = new Set()
-  for (let i = 0; i < nodes; i++) places.add(`${positions[i * 3]} ${positions[i * 3 + 1]}`)
+  for (let i = 0; i < nodes; i++) places.add(positions.slice(i * 3, i * 3 + 3).join())
   return { extent: extentOf(positions), places: places.size }
 }
 
 /** Runs one tick on eight nodes in one place with a ninth barely beside them. */
-async function beside(gpu, { gap, distanceMax }) {
-  const graph = withoutLinks(10)
+async function beside(gpu, { gap, distanceMax, dimensions }) {
+  const graph = withoutLinks(10, dimensions)
   graph.positions.fill(0)
   graph.positions[8 * 3] = gap
   graph.positions[9 * 3] = 1000
@@ -220,18 +223,18 @@ async function refuse(gpu, { nodes }) {
 }
 
 /** Runs one tick on a graph as wide as the input may be. */
-async function widest(gpu, { nodes }) {
-  const graph = withoutLinks(nodes)
+async function widest(gpu, { nodes, dimensions }) {
+  const graph = withoutLinks(nodes, dimensions)
   gpu.exactLimit = 0
   gpu.load({ ...graph, positions: graph.positions.map((at) => at * 1e9) })
   return { extent: extentOf(await gpu.run([ALPHA, ALPHA])) }
 }
 
 /** Spoils one node on the card and returns how much the others still move, as a share of a clean run. */
-async function spoil(gpu, { nodes }) {
+async function spoil(gpu, { nodes, dimensions }) {
   const moves = []
   for (const spoiled of [false, true]) {
-    const graph = withoutLinks(nodes)
+    const graph = withoutLinks(nodes, dimensions)
     gpu.exactLimit = 0
     gpu.load(graph)
     if (spoiled) gpu.device.queue.writeBuffer(gpu.pos, 0, new Float32Array([NaN, NaN, NaN, 0]))

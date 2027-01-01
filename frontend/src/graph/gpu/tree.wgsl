@@ -10,39 +10,65 @@ struct Levels {
   table: array<vec4<u32>, 16>,
 };
 
+struct Box {
+  low: vec4<f32>,
+  high: vec4<f32>,
+};
+
 @group(0) @binding(7) var<storage, read> order: array<u32>;
-@group(0) @binding(8) var<storage, read_write> sorted: array<vec4<u32>>;
+@group(0) @binding(8) var<storage, read_write> sorted: array<vec4<f32>>;
 @group(0) @binding(9) var<storage, read_write> cells: array<vec4<f32>>;
 @group(0) @binding(10) var<storage, read_write> mass: array<vec4<f32>>;
-@group(0) @binding(11) var<storage, read_write> boxes: array<vec4<f32>>;
+@group(0) @binding(11) var<storage, read_write> boxes: array<Box>;
 @group(1) @binding(0) var<uniform> level: Level;
 @group(1) @binding(1) var<uniform> levels: Levels;
 
 const LEAF_BITS: u32 = 3u;
 const LEAF: u32 = 1u << LEAF_BITS;
-const OPENING: f32 = 0.5;
-const EDGE_OPENING: f32 = 0.2;
+const OPENING_2D = vec2<f32>(0.5, 0.2);
+const OPENING_3D = vec2<f32>(0.7, 0.3);
 
-// Distance from a cell centre to the farthest corner of its box.
-fn cellReach(centre: vec2<f32>, box: vec4<f32>) -> f32 {
-  return length(max(centre - box.xy, box.zw - centre));
+// Sums over the nodes of a cell, with places relative to the cell's origin.
+struct Sums {
+  count: f32,
+  place: vec3<f32>,
+  placeSquares: f32,
+  radii: f32,
+  radiusSquares: f32,
+};
+
+// Writes a cell: centre and reach, then count, radius mean and deviation, largest radius and mean squared distance.
+fn writeCell(out: u32, origin: vec3<f32>, sums: Sums, box: Box) {
+  let offset = sums.place / sums.count;
+  let centre = origin + offset;
+  let reach = length(max(centre - box.low.xyz, box.high.xyz - centre));
+  let mean = sums.radii / sums.count;
+  let deviation = sqrt(max(sums.radiusSquares / sums.count - mean * mean, 0.0));
+  let spread = max(sums.placeSquares / sums.count - dot(offset, offset), 0.0);
+  cells[out] = vec4<f32>(centre, reach);
+  mass[out] = vec4<f32>(sums.count, bitcast<f32>(pack2x16float(vec2<f32>(mean, deviation))), box.high.w, spread);
+  boxes[out] = box;
 }
 
-// Packs a cell's node count with the mean and the variance of its radii.
-fn cellMass(count: f32, radii: f32, squares: f32) -> vec4<f32> {
-  let mean = radii / count;
-  return vec4<f32>(count, mean, max(squares / count - mean * mean, 0.0), 0.0);
-}
-
-// Mean overlap with a cell's discs, taking their radii as two sizes with the cell's mean, variance and largest.
-fn meanOverlap(gap: f32, m: vec4<f32>, largest: f32) -> f32 {
-  let above = largest - m.y;
+// Mean overlap with a cell's discs, taking their radii as two sizes with the same mean, deviation and largest.
+fn meanOverlap(gap: f32, radii: vec2<f32>, largest: f32) -> f32 {
+  let above = largest - radii.x;
   if (above < 1e-3) {
-    return max(gap + m.y, 0.0);
+    return max(gap + radii.x, 0.0);
   }
-  let share = m.z / (m.z + above * above);
-  let small = m.y - m.z / above;
+  let variance = radii.y * radii.y;
+  let share = variance / (variance + above * above);
+  let small = radii.x - variance / above;
   return share * max(gap + largest, 0.0) + (1.0 - share) * max(gap + small, 0.0);
+}
+
+// Mean of 1/distance² over a cell at distance l, counting only the part within the repulsion limit.
+fn cellPull(l: f32, variance: f32) -> f32 {
+  let halfWidth = max(sqrt(3.0 * variance), 1e-6);
+  let middle = l + f32(P.dims - 1u) * variance / (2.0 * l);
+  let inside = clamp(0.5 + (P.distanceMax - middle) / (2.0 * halfWidth), 0.0, 1.0);
+  let nearer = l - halfWidth * (1.0 - inside);
+  return inside * (1.0 - f32(P.dims - 2u) * variance / (l * l)) / (l * nearer);
 }
 
 // Fraction from 0 to 1 for a node, in a sequence that fills that range evenly.
@@ -50,10 +76,18 @@ fn fraction(i: u32, step: u32) -> f32 {
   return f32(i * step) / 4294967296.0;
 }
 
-// Place for one node of a clump within a unit disc, different for each node and evenly spread.
-fn scatter(i: u32) -> vec2<f32> {
+// Radius of the disc or ball that a number of nodes fills, as a share of one node's.
+fn filled(count: f32) -> f32 {
+  return select(sqrt(count), pow(max(count, 1e-6), 1.0 / 3.0), P.dims == 3u);
+}
+
+// Place for one node of a clump within a unit disc or ball, different for each node and evenly spread.
+fn scatter(i: u32) -> vec3<f32> {
   let angle = fraction(i, 2654435769u) * 6.2831853;
-  return vec2<f32>(cos(angle), sin(angle)) * sqrt(fraction(i, 3242174889u));
+  let share = fraction(i, 3242174889u);
+  let z = select(0.0, share * 2.0 - 1.0, P.dims == 3u);
+  let reach = filled(select(share, fraction(i, 2447445414u), P.dims == 3u));
+  return vec3<f32>(vec2<f32>(cos(angle), sin(angle)) * sqrt(1.0 - z * z), z) * reach;
 }
 
 // Copies each node into curve order.
@@ -63,7 +97,7 @@ fn gather(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
   let node = order[gid.x];
-  sorted[gid.x] = vec4<u32>(bitcast<vec2<u32>>(pos[node].xy), bitcast<u32>(radius[node]), node);
+  sorted[gid.x] = vec4<f32>(pos[node].xyz, radius[node]);
 }
 
 // Summarizes each run of LEAF nodes as one cell.
@@ -74,27 +108,20 @@ fn leaves(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   let start = gid.x * LEAF;
   let end = min(start + LEAF, P.n);
-  let origin = bitcast<vec2<f32>>(sorted[start].xy);
-  var box = vec4<f32>(origin, origin);
-  var sum = vec2<f32>(0.0, 0.0);
-  var radii = 0.0;
-  var squares = 0.0;
-  var largest = 0.0;
+  let origin = sorted[start].xyz;
+  var box = Box(sorted[start], sorted[start]);
+  var sums = Sums();
   for (var k = start; k < end; k = k + 1u) {
-    let at = bitcast<vec2<f32>>(sorted[k].xy);
-    let r = bitcast<f32>(sorted[k].z);
-    box = vec4<f32>(min(box.xy, at), max(box.zw, at));
-    sum = sum + (at - origin);
-    radii = radii + r;
-    squares = squares + r * r;
-    largest = max(largest, r);
+    let node = sorted[k];
+    let place = node.xyz - origin;
+    box = Box(min(box.low, node), max(box.high, node));
+    sums.count += 1.0;
+    sums.place += place;
+    sums.placeSquares += dot(place, place);
+    sums.radii += node.w;
+    sums.radiusSquares += node.w * node.w;
   }
-  let count = f32(end - start);
-  let centre = origin + sum / count;
-  let out = level.first + gid.x;
-  cells[out] = vec4<f32>(centre, cellReach(centre, box), largest);
-  mass[out] = cellMass(count, radii, squares);
-  boxes[out] = box;
+  writeCell(level.first + gid.x, origin, sums, box);
 }
 
 // Summarizes each group of four cells as one cell of the level above.
@@ -105,27 +132,21 @@ fn parents(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   let start = level.childFirst + gid.x * 4u;
   let end = min(start + 4u, level.childFirst + level.childCount);
-  let origin = cells[start].xy;
+  let origin = cells[start].xyz;
   var box = boxes[start];
-  var sum = vec2<f32>(0.0, 0.0);
-  var radii = 0.0;
-  var squares = 0.0;
-  var largest = 0.0;
-  var count = 0.0;
+  var sums = Sums();
   for (var k = start; k < end; k = k + 1u) {
     let m = mass[k];
-    box = vec4<f32>(min(box.xy, boxes[k].xy), max(box.zw, boxes[k].zw));
-    sum = sum + (cells[k].xy - origin) * m.x;
-    radii = radii + m.y * m.x;
-    squares = squares + (m.z + m.y * m.y) * m.x;
-    largest = max(largest, cells[k].w);
-    count = count + m.x;
+    let radii = unpack2x16float(bitcast<u32>(m.y));
+    let place = cells[k].xyz - origin;
+    box = Box(min(box.low, boxes[k].low), max(box.high, boxes[k].high));
+    sums.count += m.x;
+    sums.place += place * m.x;
+    sums.placeSquares += (m.w + dot(place, place)) * m.x;
+    sums.radii += radii.x * m.x;
+    sums.radiusSquares += dot(radii, radii) * m.x;
   }
-  let centre = origin + sum / count;
-  let out = level.first + gid.x;
-  cells[out] = vec4<f32>(centre, cellReach(centre, box), largest);
-  mass[out] = cellMass(count, radii, squares);
-  boxes[out] = box;
+  writeCell(level.first + gid.x, origin, sums, box);
 }
 
 // Computes the forces on a range of nodes, treating distant cells as single bodies.
@@ -135,13 +156,13 @@ fn treeForces(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (slot >= P.end) {
     return;
   }
-  let me = sorted[slot];
-  let i = me.w;
-  let p = bitcast<vec2<f32>>(me.xy);
-  let ri = bitcast<f32>(me.z);
+  let i = order[slot];
+  let p = sorted[slot].xyz;
+  let ri = sorted[slot].w;
+  let limits = select(OPENING_2D, OPENING_3D, P.dims == 3u);
   let charge = select(0.0, P.charge * P.alpha, P.distanceMax > 0.0);
   let maxSq = P.distanceMax * P.distanceMax;
-  var acc = vec2<f32>(0.0, 0.0);
+  var acc = vec3<f32>(0.0, 0.0, 0.0);
 
   var depth = levels.top;
   var at = 0u;
@@ -151,22 +172,20 @@ fn treeForces(@builtin(global_invocation_id) gid: vec3<u32>) {
       break;
     }
     let cell = cells[row.x + at];
-    let d = p - cell.xy;
+    let m = mass[row.x + at];
+    let d = p - cell.xyz;
     let l2 = dot(d, d);
     let l = sqrt(l2);
-    let nearest = l - cell.z;
 
-    if (!(nearest > max(P.distanceMax, ri + cell.w))) {
-      let m = mass[row.x + at];
-      let opening = select(OPENING, EDGE_OPENING, abs(l - P.distanceMax) < cell.z);
-      let clump = depth > 0u && cell.z < 1e-3 && l2 < 1e-6;
-      if (clump) {
+    if (!(l - cell.w > max(P.distanceMax, ri + m.z))) {
+      let radii = unpack2x16float(bitcast<u32>(m.y));
+      let opening = select(limits.x, limits.y, abs(l - P.distanceMax) < cell.w);
+      if (depth > 0u && cell.w < 1e-3 && l2 < 1e-6) {
         let others = m.x - select(0.0, 1.0, slot >> (LEAF_BITS + 2u * depth) == at);
-        acc = acc + scatter(i) * sqrt(others) * ((ri + m.y) * P.collideStrength - charge);
-      } else if (l2 >= 1e-6 && cell.z < opening * l) {
-        let inside = clamp(0.5 + (P.distanceMax - l) / max(2.0 * cell.z, 1e-6), 0.0, 1.0);
-        acc = acc - d * (charge * m.x * inside / l2);
-        acc = acc + d * (m.x * meanOverlap(ri - l, m, cell.w) / l * P.collideStrength);
+        acc = acc + scatter(i) * filled(others) * ((ri + radii.x) * P.collideStrength - charge);
+      } else if (l2 >= 1e-6 && cell.w < opening * l) {
+        acc = acc - d * (charge * m.x * cellPull(l, m.w / f32(P.dims)));
+        acc = acc + d * (m.x * meanOverlap(ri - l, radii, m.z) / l * P.collideStrength);
       } else if (depth > 0u) {
         depth = depth - 1u;
         at = at * 4u;
@@ -175,21 +194,20 @@ fn treeForces(@builtin(global_invocation_id) gid: vec3<u32>) {
         let start = at * LEAF;
         let end = min(start + LEAF, P.n);
         for (var k = start; k < end; k = k + 1u) {
-          let other = sorted[k];
-          let j = other.w;
-          if (j == i) {
+          if (k == slot) {
             continue;
           }
-          var e = p - bitcast<vec2<f32>>(other.xy);
+          var e = p - sorted[k].xyz;
           var e2 = dot(e, e);
           if (e2 < 1e-6) {
-            e = vec2<f32>(f32(i % 13u) - 6.0, f32(j % 11u) - 5.0) * 1e-3;
+            let j = order[k];
+            e = vec3<f32>(f32(i % 13u) - 6.0, f32(j % 11u) - 5.0, select(0.0, f32(i % 7u) - 3.0, P.dims == 3u)) * 1e-3;
             e2 = dot(e, e) + 1e-9;
           }
           if (e2 < maxSq) {
             acc = acc - e * (charge / e2);
           }
-          let rsum = ri + bitcast<f32>(other.z);
+          let rsum = ri + sorted[k].w;
           if (e2 < rsum * rsum) {
             let el = sqrt(e2);
             acc = acc + e * ((rsum - el) / el * P.collideStrength);
@@ -205,13 +223,18 @@ fn treeForces(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
   }
 
-  for (var k = adjOffset[i]; k < adjOffset[i + 1u]; k = k + 1u) {
-    let d = pos[adjTarget[k]].xy - p;
+  let first = adjOffset[i];
+  let last = adjOffset[i + 1u];
+  for (var k = first; k < last; k = k + 1u) {
+    let other = adjTarget[k];
+    let degree = f32(adjOffset[other + 1u] - adjOffset[other]);
+    let share = degree / (degree + f32(last - first));
+    let d = pos[other].xyz - p;
     let l = max(length(d), 1e-6);
-    acc = acc + d * ((l - P.linkDist) / l * P.alpha * P.linkStrength * adjBias[k]);
+    acc = acc + d * ((l - P.linkDist) / l * P.alpha * P.linkStrength * share);
   }
   if (P.centre > 0.0) {
     acc = acc - p * (P.centre * P.alpha);
   }
-  vel[i] = vec4<f32>((vel[i].xy + acc) * P.velocityDecay, 0.0, 0.0);
+  vel[i] = vec4<f32>((vel[i].xyz + acc) * P.velocityDecay, 0.0);
 }

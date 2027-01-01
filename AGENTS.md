@@ -45,7 +45,7 @@ a deliberate move *away* from the obvious design:
 | `src/embed.rs` | Optional semantic tier (`SEARCH_EMBED_URL`); inert unless configured |
 | `frontend/src/composables/` | Singleton stores: `useGraph` (data/selection/hover), `useSearch`, `useViewMode` |
 | `frontend/src/graph/` | Render modules: `binary` (reads the reply), `buffers`, `camera`, `labels`, `layers`, `simulation`, `state` |
-| `frontend/src/graph/gpu/` | The WebGPU settle: `forces.wgsl` compares every pair (small graphs, 3D), `tree.wgsl` groups distant nodes (larger 2D graphs) |
+| `frontend/src/graph/gpu/` | The WebGPU settle: `forces.wgsl` compares every pair (small graphs), `tree.wgsl` groups distant nodes (larger graphs, 2D and 3D) |
 | `frontend/src/components/` | `GraphCanvas` (deck.gl host), `HudPanel`, `TypeLegend`, `NodeDetail` |
 | `frontend/src/index.ts` | Library entry (`GraphViewer`, `configureGraphApi`) consumed by the Hub |
 | `Dockerfile` | Rust build → slim runtime serving the API only |

@@ -19,7 +19,7 @@ changed shape between runs.
 | 6 | Settle in a Web Worker | O(n log n) × ~100 ticks blocks the main thread for seconds | **done** |
 | 2b | WebGPU compute settle | the worker fixed responsiveness, not wall time | **done** |
 | 7 | Binary transport | the JSON reply is 19.5 MB, and cannot be read at all past about 1.6M nodes | **done** |
-| 8 | 2D settle without comparing every pair | 16 s at 250k, and about 4 minutes at 1M by extrapolation | **done** |
+| 8 | Settle without comparing every pair | 16 s at 250k, and about 4 minutes at 1M by extrapolation | **done** |
 
 ## Baseline — 60k fixture, and why the ranking above was wrong
 
@@ -88,8 +88,8 @@ output says which did, and what it cost:
 [layout] gpu · 60000 nodes · 89 ticks · 1218 ms
 ```
 
-**Repulsion compared every pair.** That is exact, and it is still what small graphs and 3D use; see
-the last section for larger 2D graphs. Collision becomes a symmetric velocity impulse
+**Repulsion compared every pair.** That is exact, and it is still what small graphs use; see
+the last two sections for larger ones. Collision becomes a symmetric velocity impulse
 instead of d3's iterative positional pass, which also removes its dependence on node ordering.
 
 | Full settle, 60k | Wall time | UI during |
@@ -201,8 +201,8 @@ Forces at 60 000 nodes against all pairs, as a share of the root mean square for
 
 | | RMS error | 99th percentile |
 |---|---|---|
-| Spread out | 1.4% | 2.9% |
-| Nine nodes in ten in six places | 1.0% | 2.6% |
+| Spread out | 0.9% | 2.1% |
+| Nine nodes in ten in six places | 0.9% | 2.4% |
 
 Full settle, 89 ticks, headless Chromium, RTX 4080. Medians of three or four runs with the load
 between 35 and 50 on 16 cores, so the wall times are pessimistic and vary by about a fifth. Card time
@@ -242,3 +242,30 @@ Two traps. Sizing the steps by the clock shrank them whenever the computer was b
 nodes went from 15 seconds to more than 90. And an old sort is worse than none: when a dense graph bursts apart
 in its first ticks, sorting every fourth tick took 14 s at 60 000 nodes. Sorting as soon as the order
 has decayed, with steps of at least 8 192 nodes so that the card stays full, takes 0.8 s.
+
+## Done: the same tree in 3D
+
+The same cells, over a Hilbert curve through the volume. Forces at 60 000 nodes against all pairs: 2.3%
+RMS error spread out and 1.9% packed into six places, with 99th percentiles of 5.1% and 4.5%.
+
+Same measurement as in 2D. The load was between 46 and 54 up to 250 000 nodes, and between 11 and 39
+for every pair at 250 000 and for the 1 000 000 rows, so compare card times rather than wall times.
+
+| Nodes | Every pair | Tree | Card time, every pair | Card time, tree | Longest step on the card |
+|---|---|---|---|---|---|
+| 10 000 | 307 ms | 418 ms | 93 ms | 132 ms | 2.5 ms |
+| 15 000 | 304 ms | 434 ms | 148 ms | 149 ms | 2.9 ms |
+| 20 000 | 411 ms | 534 ms | 208 ms | 154 ms | 2.7 ms |
+| 60 000 | 1.4 s | **1.1 s** | 1.03 s | 0.21 s | 3.8 ms |
+| 250 000 | 13.1 s (one run) | **4.9 s** | 11.8 s | 0.95 s | 7.1 ms |
+| 1 000 000 | not run | **15 s** | not run | 4.2 s | 9.8 ms |
+| 250 000, in six places | not run | **4.2 s** | not run | 0.89 s | 7.7 ms |
+| 1 000 000, in six places | not run | **12 s** | not run | 3.0 s | 9.1 ms |
+
+Both methods cost the card the same at 15 000 nodes, so the switch stays there in 3D too.
+
+Three things differ from 2D. A cell may reach further for its distance (0.7, and 0.3 near the cut-off),
+because a strict limit opens far more cells in a volume: the 2D limits cost the card eight times as
+much at 60 000 nodes. A cell pushes slightly less than one body at its centre would, by an amount that
+depends on its spread; in a plane that correction is exactly zero. And the nodes are sorted again
+sooner, because an ageing order costs more.
