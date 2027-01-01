@@ -335,6 +335,9 @@ const CASES = {
   'a card that is slow to build the tree twice is left to the CPU': [
     'pace', { nodes: 60000, ticks: 20, build: 150, each: 0.0015 }, (found) => handedOver(found, 12, 2),
   ],
+  'a card that turns slow at building the tree is left to the CPU at the second slow build': [
+    'pace', { nodes: 60000, ticks: 20, build: 2, each: 0.0015, odd: { 10: 150, 19: 150 } }, (found) => handedOver(found, 20, 3),
+  ],
   'a card that is slow to build the tree once keeps the work': [
     'pace', { nodes: 60000, ticks: 4, build: 30, each: 0.0015, odd: { 0: 150 } }, ({ failure }) => assert.equal(failure, null),
   ],

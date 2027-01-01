@@ -309,7 +309,7 @@ export class GpuLayout {
     const took = onCard ?? performance.now() - from
     this.longestStep = Math.max(this.longestStep, took)
     this.untimed = false
-    if (onCard !== null) this.checkPace(count, onCard)
+    if (onCard !== null) this.checkPace(count, build, onCard)
     if (count > 0 && (start === 0 || count === this.stepNodes)) this.resize(count, took)
     if (build && took > SLOW_STEP_MS) this.buildApart = true
     return true
@@ -323,9 +323,9 @@ export class GpuLayout {
   }
 
   /** Throws when the card needed too long for several tree builds, or several steps of the smallest size, in a row. */
-  private checkPace(count: number, took: number): void {
-    if (count === 0) this.slowBuilds = took > SLOW_BUILD_MS ? this.slowBuilds + 1 : 0
-    else {
+  private checkPace(count: number, build: boolean, took: number): void {
+    if (build) this.slowBuilds = took > SLOW_BUILD_MS ? this.slowBuilds + 1 : 0
+    if (count > 0) {
       const slow = this.stepNodes === WORKGROUP && took > SLOW_STEP_MS
       this.slowSlices = slow ? this.slowSlices + 1 : 0
     }
