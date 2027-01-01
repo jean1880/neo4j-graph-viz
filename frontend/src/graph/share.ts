@@ -1,4 +1,3 @@
-/** How many links a whole graph in view may always draw. */
 export const OVERVIEW_LINKS = 200_000
 
 /** The links to draw, most important first, and how many of them every view draws. */

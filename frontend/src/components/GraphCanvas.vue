@@ -141,7 +141,6 @@ function labels(): Label[] {
   return labelCache;
 }
 
-// --- links -------------------------------------------------------------------------------------
 let extent: Bounds | null = null;
 const linkPercent = ref(100);
 
@@ -795,7 +794,7 @@ onBeforeUnmount(() => {
   ></div>
   <p
     v-if="linkPercent < 100"
-    class="pointer-events-none absolute right-4 bottom-9 z-10 text-sm text-fg-muted"
+    class="pointer-events-none absolute top-16 right-4 z-10 max-w-[calc(100%-264px-3rem)] text-right text-sm text-fg-muted"
   >
     {{ linkPercent }}% of links drawn · zoom in for more
   </p>

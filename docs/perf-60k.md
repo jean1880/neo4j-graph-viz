@@ -299,6 +299,9 @@ many, which keeps the ink on the screen about level. A million links are all dra
 - **The order** comes from a hash of the two node ids and the type, so it is the same on every load.
   Each node gets its first link before any node gets a second, and the overview never draws fewer than
   those first links. A node that has links therefore always shows one. A chain can still show gaps.
+  At a million links this takes the main thread 80 to 104 ms for the hash, once per load, and 57 to
+  112 ms for the order, on load and after every filter, group or search change that leaves more than
+  200 000 links (seven runs each in Chrome, on the laptop's processor).
 - **A filter or search** orders only the links it leaves, so a small result is always drawn whole.
 - **The hovered and the selected node** have their links in a layer of their own, at every zoom.
 - **A note** in the corner gives the percentage drawn, because a missing line otherwise reads as
