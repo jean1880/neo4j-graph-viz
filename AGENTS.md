@@ -40,11 +40,11 @@ a deliberate move *away* from the obvious design:
 | `src/main.rs` | Service wiring: config from env, Neo4j connect, router, in-memory cache, bind |
 | `src/lib.rs` | `build_router`: auth-gated `/api/*`, health routes, JSON 404 fallback |
 | `src/graph/` | Bolt fetch, the `{nodes, links}` transform, the binary reply, CSR adjacency, shaping, and the benchmark fixture |
-| `src/layout/` | Force layout: Fruchterman–Reingold, rayon-parallel, deterministic. `quadtree` for 2D, `octree` for 3D |
+| `src/layout/` | Force layout: Fruchterman–Reingold, rayon-parallel, deterministic. `quadtree` for 2D, `octree` for 3D, `steady` adds nodes to a kept layout, `store` keeps layouts in memory and in the optional file |
 | `src/search/` | Fuzzy + field-weighted scoring, then score-decay expansion over the graph |
 | `src/embed.rs` | Optional semantic tier (`SEARCH_EMBED_URL`); inert unless configured |
 | `frontend/src/composables/` | Singleton stores: `useGraph` (data/selection/hover), `useSearch`, `useViewMode` |
-| `frontend/src/graph/` | Render modules: `binary` (reads the reply), `buffers`, `camera`, `labels`, `layers`, `simulation`, `state` |
+| `frontend/src/graph/` | Render modules: `binary` (reads the reply), `buffers`, `camera`, `labels`, `layers`, `simulation`, `state`, `steady` (remembers where nodes settled), `around` (finds room for new nodes among them) |
 | `frontend/src/graph/gpu/` | The WebGPU settle: `forces.wgsl` compares every pair (small graphs), `tree.wgsl` groups distant nodes (larger graphs, 2D and 3D) |
 | `frontend/src/components/` | `GraphCanvas` (deck.gl host), `HudPanel`, `TypeLegend`, `NodeDetail` |
 | `frontend/src/index.ts` | Library entry (`GraphViewer`, `configureGraphApi`) consumed by the Hub |
@@ -74,6 +74,10 @@ Nothing about the target schema is compiled in:
 - `GRAPH_MAX_NODES` / `GRAPH_MAX_RELS` / `GRAPH_MAX_PROP_CHARS` — fetch caps.
 - `GRAPH_CACHE_TTL_SECS` — how long a fetched graph is reused (`0` disables the cache).
 - `GRAPH_LAYOUT_*` — layout tuning (iterations, theta, scale, gravity, seed).
+- `GRAPH_LAYOUT_FILE` — a file that keeps the node positions (ids and coordinates, 2D and 3D) across
+  restarts. Unset, nothing is written to disk. Its folder must exist, be writable and, in a container,
+  be a volume; one server per file. A file that is missing, damaged, of another version or written with
+  other layout tuning is ignored, the graph is laid out from scratch, and the file is replaced.
 - `SEARCH_EMBED_*` — the optional semantic-search tier; entirely inert unless `SEARCH_EMBED_URL`
   is set, which is how the published image ships.
 
@@ -133,6 +137,18 @@ Run the image with the environment injected by your orchestrator. The container 
   make the client cold-start: that is what used to cost ~8 fps for fifteen seconds. Force scale
   must come from the **server** layout (`Buffers.edgeScale`), never the live one, or repeated
   restarts compound the expansion.
+- **Nodes the user knows do not move, in both stages.** The server pins every node of the last layout by
+  element id and only places the new ones (`src/layout/steady.rs`). It lays everything out again when more
+  than 25% of the nodes were placed that way, fewer than half the nodes of the last whole layout are left,
+  or the link length per node grew by more than about a fifth. Pinning on the server alone is not enough:
+  the browser's settle is chaotic, and 1% more nodes moved others by up to a quarter of the graph's size.
+  So the page remembers where each node settled (`frontend/src/graph/steady.ts`, in memory and IndexedDB,
+  valid only while the server still has the node in the same place) and settles only the new ones.
+  Numbers are in `docs/perf-60k.md`.
+- **Graph builds run one at a time**, also when the caller leaves. `GET /api/graph?layout=new` lays
+  everything out again with another seed, for every user. Requests that arrive meanwhile share the result;
+  after it, the next one gets 429 with `Retry-After` for five times as long as the layout took, and at
+  least 10 seconds. Anyone who can read the graph can call it, so keep that limit.
 - **The semantic search tier must stay optional.** With `SEARCH_EMBED_URL` unset, no request is
   made and search falls back to fuzzy matching. A hard dependency on an embedding service would
   make the published image useless to anyone who does not run one.
@@ -143,7 +159,7 @@ Run the image with the environment injected by your orchestrator. The container 
   needs updating.
 - **The binary graph format has two halves.** `src/graph/binary.rs` writes it and
   `frontend/src/graph/binary.ts` reads it. Any change to the layout raises `FORMAT_VERSION` in both
-  and regenerates `frontend/tests/data` with `UPDATE_SAMPLES=1 cargo test --test binary`. The server
+  and regenerates `frontend/tests/data` with `UPDATE_SAMPLES=1 cargo test --test binary --test steady`. The server
   must be deployed before a page that needs it: an older server answers JSON, which the page refuses.
 - **Queries stay `LIMIT`-bounded.** `fetch()` returns the whole graph; an unbounded `MATCH (n)`
   will exhaust server memory and hand the browser a payload no force simulation can lay out.

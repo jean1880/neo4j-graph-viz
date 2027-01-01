@@ -284,3 +284,42 @@ because a strict limit opens far more cells in a volume: the 2D limits cost the 
 much at 60 000 nodes. A cell pushes slightly less than one body at its centre would, by an amount that
 depends on its spread; in a plane that correction is exactly zero. And the nodes are sorted again
 sooner, because an ageing order costs more.
+
+## Done: known nodes stay when the graph changes
+
+`src/layout/steady.rs` on the server, `frontend/src/graph/steady.ts` and `around.ts` in the page. Measured
+with the fixture on a four-thread laptop, the page's code running in Node with d3. Movement of the nodes
+that were there before, as a share of the graph's diameter (the middle 99% of its nodes), as median / 99th
+percentile / largest:
+
+| 10 000 nodes, added | Server | Page, only the server pinned | Page, now |
+|---|---|---|---|
+| 1%, 2D | 0 / 0 / 0 | 1.0% / 6.5% / 22% | **0 / 0 / 0** |
+| 5%, 2D | 0 / 0 / 0 | 1.7% / 13% / 31% | **0 / 0 / 0** |
+| 20%, 2D | 0 / 0 / 0 | 4.3% / 21% / 34% | **0 / 0 / 0** |
+| 1%, 3D | 0 / 0 / 0 | 1.2% / 7.5% / 28% | **0 / 0 / 0** |
+| 5%, 3D | 0 / 0 / 0 | 2.3% / 15% / 29% | **0 / 0 / 0** |
+| 20%, 3D | 0 / 0 / 0 | 5.1% / 21% / 35% | **0 / 0 / 0** |
+
+At 60 000 nodes both stages also give 0 / 0 / 0 for 1%, 5% and 20%, in 2D and 3D. The middle column is the
+trap: the settle expands the layout several times over and amplifies any difference in its input.
+
+Placing 1% at 60 000 nodes takes the server 0.6 s instead of 4 s, and the page 0.7 s in 2D and 2.5 s in 3D
+instead of a whole settle. 20% takes the page 16 s in 2D and 50 s in 3D, in the worker, with the known
+nodes in place from the start.
+
+**The limits.** Mean link length per node on the server against a whole new layout, 10 000 nodes:
+
+| Change | 2D | 3D |
+|---|---|---|
+| 20% added | +7% | +4% |
+| 25% added | +9% | +5% |
+| 33% added | +12% | +7% |
+| 20% of the links rewired | +19% | +20% |
+| 40% of the links rewired | +38% | +40% |
+
+25% added is the limit: links stay within a tenth of a new layout, and after the page's settle their mean
+length is the same as in a new one. Refreshes that each add 1% end up where one large step does, and the 34th
+lays everything out again. Rewired links are laid out again once the length per node has grown by a fifth
+and one ideal link length. Removing nodes never stretches anything; below half, what is left is scattered
+over the space of a graph twice its size, so it is laid out again.
