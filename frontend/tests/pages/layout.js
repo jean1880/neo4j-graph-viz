@@ -50,10 +50,10 @@ export function makeGraph(n, clustered, dimensions = 2) {
 }
 
 /** Computes the force on one node from every other node and from its links. */
-function exactForce(graph, degree, i) {
+function exactForce(graph, degree, i, alpha) {
   const { positions: p, radii, links } = graph
   const [x, y, z] = p.subarray(i * 3, i * 3 + 3)
-  const force = [x, y, z].map((at) => -at * graph.centre * ALPHA)
+  const force = [x, y, z].map((at) => -at * graph.centre * alpha)
   for (let j = 0; j < radii.length; j++) {
     if (j === i) continue
     const dx = x - p[j * 3]
@@ -61,7 +61,7 @@ function exactForce(graph, degree, i) {
     const dz = z - p[j * 3 + 2]
     const l2 = dx * dx + dy * dy + dz * dz
     if (l2 < 1e-6) continue
-    let push = l2 < graph.distanceMax ** 2 ? -(graph.charge * ALPHA) / l2 : 0
+    let push = l2 < graph.distanceMax ** 2 ? -(graph.charge * alpha) / l2 : 0
     const reach = radii[i] + radii[j]
     if (l2 < reach * reach) push += (reach / Math.sqrt(l2) - 1) * COLLIDE
     force[0] += dx * push
@@ -75,30 +75,36 @@ function exactForce(graph, degree, i) {
       const d = [0, 1, 2].map((axis) => p[other * 3 + axis] - p[i * 3 + axis])
       const l = Math.max(Math.hypot(...d), 1e-6)
       const share = degree[other] / (degree[mine] + degree[other])
-      const pull = ((l - graph.linkDist) / l) * ALPHA * graph.linkStrength * share
+      const pull = ((l - graph.linkDist) / l) * alpha * graph.linkStrength * share
       for (let axis = 0; axis < 3; axis++) force[axis] += d[axis] * pull
     }
   }
   return force
 }
 
-/** Returns the errors of one tick's forces on sampled nodes, as shares of the root mean square force. */
+/** Compares the forces on a generated graph with the exact ones. */
 async function compareForces(gpu, { nodes, clustered, exact, firstStep, dimensions, radius }) {
   const graph = makeGraph(nodes, clustered, dimensions)
   if (radius) graph.radii.fill(radius)
+  gpu.exactLimit = exact ? Infinity : 0
+  return forceErrors(gpu, graph, { firstStep })
+}
+
+/** Returns the errors of one tick's forces on sampled nodes, as shares of the root mean square force. */
+async function forceErrors(gpu, graph, { firstStep, alpha = ALPHA }) {
+  const nodes = graph.radii.length
   const degree = new Uint32Array(nodes)
   for (const end of graph.links) degree[end]++
-  gpu.exactLimit = exact ? Infinity : 0
   gpu.load(graph)
   if (firstStep) gpu.stepNodes = firstStep
-  const moved = await gpu.run([ALPHA])
+  const moved = await gpu.run([alpha])
   const errors = []
   let errorSum = 0
   let forceSum = 0
   const samples = Math.min(1000, nodes)
   for (let s = 0; s < samples; s++) {
     const i = Math.floor((s * nodes) / samples)
-    const force = exactForce(graph, degree, i)
+    const force = exactForce(graph, degree, i, alpha)
     const error = Math.hypot(
       ...force.map((f, axis) => (moved[i * 3 + axis] - graph.positions[i * 3 + axis]) / DECAY - f),
     )
@@ -134,23 +140,86 @@ async function dense(gpu, { nodes, exact, dimensions = 2 }) {
   }
   for (let e = 0; e < half * half; e++) links.set([Math.floor(e / half), half + (e % half)], e * 2)
   const radii = new Float32Array(nodes)
-  const none = { charge: 0, linkDist: 0, centre: 0, distanceMax: 0 }
   gpu.exactLimit = exact ? Infinity : 0
-  gpu.load({ positions, radii, links, dimensions, dist: 0, linkStrength: 0.35, ...none })
-  const found = await gpu.run(schedule())
-  return { finite: found.every(Number.isFinite), extent: extentOf(found) }
+  gpu.load({
+    ...{ positions, radii, links, dimensions, dist: 0, charge: 0, centre: 0, distanceMax: 0 },
+    linkDist: 100,
+    linkStrength: 0.35,
+  })
+  const alphas = schedule()
+  const near = await gpu.run(alphas.slice(0, -4))
+  const found = await gpu.run(alphas.slice(-4))
+  let length = 0
+  for (let i = 0; i < half; i++) {
+    length += Math.hypot(...[0, 1, 2].map((axis) => found[i * 3 + axis] - found[(half + i) * 3 + axis])) / half
+  }
+  return { finite: found.every(Number.isFinite), length, lastMove: meanMove(near, found), limited: limited(gpu) }
 }
 
-/** Spoils one node on the card between two runs and returns how the second fails and what is kept. */
-async function diverge(gpu, { nodes, spoiled, exact, dimensions }) {
+/** Returns whether the layout has had to limit the links of the loaded graph. */
+function limited(gpu) {
+  return gpu.maxStiffness < 100
+}
+
+/** Spoils one node on the card before some of the coming ticks, after a number of untouched ones. */
+function spoilTicks(gpu, spoiled, untouched, count) {
+  const { tick } = gpu
+  let at = 0
+  gpu.tick = function (...args) {
+    const due = at >= untouched && at < untouched + count
+    at++
+    if (due) this.device.queue.writeBuffer(this.pos, 0, new Float32Array([Number(spoiled), 0, 0, 0]))
+    return tick.apply(this, args)
+  }
+}
+
+/** Spoils one node before the given number of ticks and returns how the run ends, what is kept and how the next load does. */
+async function diverge(gpu, { nodes, spoiled, times, exact, dimensions }) {
   gpu.exactLimit = exact ? Infinity : 0
   gpu.load(withoutLinks(nodes, dimensions))
   const good = await gpu.run([ALPHA])
-  gpu.device.queue.writeBuffer(gpu.pos, 0, new Float32Array([Number(spoiled), 0, 0, 0]))
-  const failure = await failureOf(() => gpu.run([ALPHA]))
-  const kept = gpu.lastGood?.every((at, k) => at === good[k])
+  spoilTicks(gpu, spoiled, 0, times)
+  let result = null
+  const failure = await failureOf(async () => (result = await gpu.run([ALPHA])))
+  delete gpu.tick
+  const found = {
+    failure,
+    limited: limited(gpu),
+    kept: gpu.lastGood.positions?.every((at, k) => at === good[k]),
+    finite: result?.every(Number.isFinite),
+    moved: result && meanMove(good, result),
+  }
   gpu.load(withoutLinks(nodes, dimensions))
-  return { failure, kept, next: await failureOf(() => gpu.run([ALPHA])) }
+  return { ...found, next: await failureOf(() => gpu.run([ALPHA])), nextLimited: limited(gpu) }
+}
+
+/** Lets one long run fail after some good ticks and compares what it kept with a clean run up to the kept alpha. */
+async function snapshot(gpu, { nodes, untouched }) {
+  const alphas = schedule().slice(0, 12)
+  gpu.exactLimit = 0
+  gpu.load(withoutLinks(nodes))
+  spoilTicks(gpu, NaN, untouched, Infinity)
+  const failure = await failureOf(() => gpu.run(alphas))
+  delete gpu.tick
+  const { positions, alpha } = gpu.lastGood
+  const ticks = alphas.indexOf(alpha) + 1
+  gpu.load(withoutLinks(nodes))
+  const clean = ticks > 0 ? await gpu.run(alphas.slice(0, ticks)) : positions
+  return { failure, ticks, apart: extentOf(clean.map((at, k) => at - positions[k])) }
+}
+
+/** Returns the errors of the springs alone in a graph where every node has the same number of links. */
+async function springs(gpu, { nodes, degree, strength, exact, dimensions = 2 }) {
+  const random = generator(11)
+  const graph = { ...withoutLinks(nodes, dimensions), charge: 0, distanceMax: 0, linkStrength: strength }
+  graph.radii.fill(0)
+  graph.links = new Int32Array(nodes * degree)
+  for (let turn = 0; turn < degree / 2; turn++) {
+    const away = 1 + Math.floor(random() * (nodes - 1))
+    for (let i = 0; i < nodes; i++) graph.links.set([i, (i + away) % nodes], (turn * nodes + i) * 2)
+  }
+  gpu.exactLimit = exact ? Infinity : 0
+  return { ...(await forceErrors(gpu, graph, { alpha: ALPHA * (1 - 0.045) })), limited: limited(gpu) }
 }
 
 /** Runs one tick on 32 nodes close together and one far from them, and returns how far that one moves. */
@@ -425,7 +494,7 @@ async function loadWhenLost() {
   return { failure: await failureOf(() => gpu.load(withoutLinks(100))) }
 }
 
-/** Returns which sizes the layout gives to the tree when left to itself, and how many nodes the first step it runs covers. */
+/** Returns which sizes the layout gives to the tree when left to itself, and how many nodes its first two steps cover and whether they build the tree. */
 async function choose() {
   const gpu = await createLayout()
   const trees = {}
@@ -434,9 +503,10 @@ async function choose() {
     gpu.load(withoutLinks(nodes))
     trees[nodes] = gpu.tree !== null
     const { submitStep } = gpu
-    gpu.submitStep = function (alpha, start, count) {
-      steps[nodes] ??= count
-      submitStep.call(this, alpha, start, count)
+    gpu.submitStep = function (alpha, start, count, build) {
+      const list = (steps[nodes] ??= [])
+      if (list.length < 2) list.push([count, build])
+      submitStep.call(this, alpha, start, count, build)
     }
     await gpu.run([ALPHA])
     delete gpu.submitStep
@@ -445,35 +515,35 @@ async function choose() {
   return { trees, steps }
 }
 
-/** Runs ticks on a card that pretends to need the given times for the tree, for each node and for one odd step. */
-async function pace(gpu, { nodes, ticks, build, each, odd = {}, exact }) {
+/** Runs ticks on a card that pretends to need the given times for the tree, each node and odd steps, read from the card or only by the clock. */
+async function pace(gpu, { nodes, ticks, build, each, odd = {}, quickEvery, exact, untimed }) {
+  const { queue } = gpu.device
   gpu.exactLimit = exact ? Infinity : 0
   gpu.load(withoutLinks(nodes))
   const steps = []
-  const { tree } = gpu
-  if (tree) {
-    const { encodeBuild } = tree
-    tree.encodeBuild = function (pass) {
-      steps.push({ built: true })
-      encodeBuild.call(this, pass)
-    }
-  }
+  let now = 0
   const { submitStep } = gpu
-  gpu.submitStep = function (alpha, start, count) {
-    const before = steps.length
-    submitStep.call(this, alpha, start, count)
-    const step = steps.length > before ? steps.pop() : { built: false }
-    const took = odd[steps.length] ?? (step.built ? build : 0) + count * each
-    steps.push({ ...step, start, count, took })
+  gpu.submitStep = function (alpha, start, count, built) {
+    submitStep.call(this, alpha, start, count, built)
+    const quick = quickEvery && steps.length % quickEvery === 0
+    const took = quick ? 1 : (odd[steps.length] ?? (built ? build : 0) + count * each)
+    steps.push({ built, start, count, took })
+    now += took
   }
   gpu.clock?.destroy()
-  gpu.clock = { encodeCopy() {}, destroy() {}, read: async () => steps.at(-1).took }
+  gpu.clock = { encodeCopy() {}, destroy() {}, read: async () => (untimed ? null : steps.at(-1).took) }
   const { checkPace } = gpu
   delete gpu.checkPace
+  let waits = 0
+  queue.onSubmittedWorkDone = async () => void waits++
+  performance.now = () => now
   try {
     const failure = await failureOf(() => gpu.run(Array(ticks).fill(ALPHA)))
-    return { failure, steps, kept: gpu.lastGood?.length, finite: gpu.lastGood?.every(Number.isFinite) }
+    const { positions } = gpu.lastGood
+    return { failure, steps, waits, kept: positions?.length, finite: positions?.every(Number.isFinite) }
   } finally {
+    delete performance.now
+    delete queue.onSubmittedWorkDone
     delete gpu.submitStep
     gpu.checkPace = checkPace
   }
@@ -547,6 +617,8 @@ const jobs = {
   settle,
   dense,
   diverge,
+  snapshot,
+  springs,
   alone,
   supersede,
   tiny,

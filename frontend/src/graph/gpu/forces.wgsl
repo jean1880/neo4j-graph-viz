@@ -11,6 +11,7 @@ struct Params {
   distanceMax: f32,
   velocityDecay: f32,
   collideStrength: f32,
+  maxStiffness: f32,
 };
 
 @group(0) @binding(0) var<storage, read_write> pos: array<vec4<f32>>;
@@ -22,14 +23,13 @@ struct Params {
 @group(0) @binding(6) var<uniform> P: Params;
 
 const TILE: u32 = 256u;
-const MAX_STIFFNESS: f32 = 2.0;
 
 var<workgroup> tilePos: array<vec4<f32>, 256>;
 var<workgroup> tileRad: array<f32, 256>;
 
-// Share of its links' pull that a node takes, below one only when all of it would throw the node far past its neighbours.
+// Share of its links' pull that a node takes: all of it, unless their summed strength is above the limit.
 fn eased(stiffness: f32) -> f32 {
-  return MAX_STIFFNESS / max(stiffness, MAX_STIFFNESS);
+  return select(1.0, P.maxStiffness / stiffness, stiffness > P.maxStiffness);
 }
 
 // Adds the forces from the nodes between P.start and P.end to every node, and the links after the last range.

@@ -122,10 +122,9 @@ let generation = 0
 /** Settles the graph on the GPU in batches of ticks, and returns null or the alpha from which the CPU has to go on. */
 async function startGpu(msg: StartMessage, n: number): Promise<number | null> {
   const mine = generation
-  let alpha = ALPHA
   gpu = await (created ??= GpuLayout.create())
   if (mine !== generation) return null
-  if (!gpu?.available) return alpha
+  if (!gpu?.available) return ALPHA
 
   const tuning = TUNING[msg.dimensions]
   const { dist, settings } = msg
@@ -152,7 +151,6 @@ async function startGpu(msg: StartMessage, n: number): Promise<number | null> {
       const last = i + batch >= schedule.length
       if (!positions || mine !== generation) return null
       ctx.postMessage({ type: last ? 'end' : 'tick', run, positions }, [positions.buffer])
-      if (!last) alpha = schedule[i + batch - 1]
       if (last) {
         const took = (performance.now() - t0).toFixed(0)
         console.info(
@@ -164,8 +162,9 @@ async function startGpu(msg: StartMessage, n: number): Promise<number | null> {
   } catch (err) {
     if (mine !== generation) return null
     console.warn('[gpu] layout failed, falling back to CPU', err)
-    if (gpu.lastGood.length > 0) msg.positions.set(gpu.lastGood)
-    return alpha
+    const { positions, alpha } = gpu.lastGood
+    if (positions.length > 0) msg.positions.set(positions)
+    return alpha ?? ALPHA
   } finally {
     if (mine === generation) gpu.release()
   }

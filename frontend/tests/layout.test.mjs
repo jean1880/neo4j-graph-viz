@@ -126,23 +126,31 @@ function finished({ made, live, length, finite, runs }) {
   assert.ok(made > 0)
 }
 
-/** Asserts that two groups pulled together from 1,000 on either side stayed between them. */
-function together({ finite, extent }) {
-  assert.ok(finite)
-  within('extent', extent, 0, 1100)
+/** Asserts that links which start 2,000 long ended near their rest length of 100, at rest, after the limit was needed. */
+function together({ finite, length, lastMove, limited }) {
+  assert.deepEqual({ finite, limited }, { finite: true, limited: true })
+  within('length', length, 80, 120)
+  within('last move', lastMove, 0, 0.5)
 }
 
 /** Asserts that a run failed for its positions, kept the good ones and did not spoil the next load. */
-function rejected({ failure, kept, next }) {
+function rejected({ failure, kept, next, nextLimited }) {
   assert.match(String(failure), /diverged/)
-  assert.deepEqual({ kept, next }, { kept: true, next: null })
+  assert.deepEqual({ kept, next, nextLimited }, { kept: true, next: null, nextLimited: false })
 }
 
-/** Asserts that a run gave up on a slow card soon and with usable positions. */
-function handedOver({ failure, steps, kept, finite }) {
+/** Asserts that springs match the reference without a limit on them. */
+function sameSprings(found) {
+  sameForces(found)
+  assert.equal(found.limited, false)
+}
+
+/** Asserts that a run gave up on a slow card with usable positions, and how many steps and tree builds that took at most. */
+function handedOver({ failure, steps, kept, finite }, mostSteps, builds) {
   assert.match(String(failure), /too slow/)
   assert.deepEqual({ kept, finite }, { kept: 180_000, finite: true })
-  within('steps', steps.length, 10, 100)
+  within('steps', steps.length, 2, mostSteps)
+  assert.equal(steps.filter((step) => step.built).length, builds)
 }
 
 const CASES = {
@@ -170,10 +178,36 @@ const CASES = {
   'a graph with more links than its springs can bear settles with the exact method': [
     'dense', { nodes: 2000, exact: true }, together,
   ],
-  'a position that is not a number is never returned': ['diverge', { nodes: 9000, spoiled: 'NaN' }, rejected],
-  'a position beyond all reach is never returned': ['diverge', { nodes: 9000, spoiled: '1e15' }, rejected],
+  '30 links at each node pull as they should': ['springs', { nodes: 2000, degree: 30, strength: 0.35 }, sameSprings],
+  '40 links at each node pull as they should': ['springs', { nodes: 2000, degree: 40, strength: 0.35 }, sameSprings],
+  '30 links at each node pull as they should in 3D': [
+    'springs', { nodes: 2000, degree: 30, strength: 0.45, dimensions: 3 }, sameSprings,
+  ],
+  '40 links at each node pull as they should in 3D': [
+    'springs', { nodes: 2000, degree: 40, strength: 0.45, dimensions: 3 }, sameSprings,
+  ],
+  '40 links at each node pull as they should with the exact method': [
+    'springs', { nodes: 2000, degree: 40, strength: 0.35, exact: true }, sameSprings,
+  ],
+  'a position that is not a number is never returned': [
+    'diverge', { nodes: 9000, spoiled: 'NaN', times: 2 }, rejected,
+  ],
+  'a position beyond all reach is never returned': ['diverge', { nodes: 9000, spoiled: '1e15', times: 2 }, rejected],
   'the exact method never returns a position that is not a number': [
-    'diverge', { nodes: 3000, spoiled: 'NaN', exact: true }, rejected,
+    'diverge', { nodes: 3000, spoiled: 'NaN', times: 2, exact: true }, rejected,
+  ],
+  'a run goes on with limited links after useless positions': [
+    'diverge', { nodes: 9000, spoiled: 'NaN', times: 1 }, ({ failure, limited, finite, moved, nextLimited }) => {
+      assert.deepEqual({ failure, limited, finite, nextLimited }, { failure: null, limited: true, finite: true, nextLimited: false })
+      within('moved', moved, 1e-3, 100)
+    },
+  ],
+  'the positions kept from a failed run belong to the alpha kept with them': [
+    'snapshot', { nodes: 9000, untouched: 6 }, ({ failure, ticks, apart }) => {
+      assert.match(String(failure), /diverged/)
+      within('ticks', ticks, 1, 6)
+      within('apart', apart, 0, 1e-3)
+    },
   ],
   'a node alone in its cell does not push itself': [
     'alone', {}, ({ lone, other }) => {
@@ -264,15 +298,18 @@ const CASES = {
   'the tree takes over above 15,000 nodes': [
     'choose', {}, ({ trees }) => assert.deepEqual(trees, { 15000: false, 15001: true }),
   ],
-  'the first step covers only part of the nodes': [
-    'choose', {}, ({ steps }) => assert.deepEqual(steps, { 15000: 4096, 15001: 8192 }),
+  'the first steps are a part of the pairs, or the tree and then a few nodes': [
+    'choose', {}, ({ steps }) => {
+      assert.deepEqual(steps[15000][0], [4096, false])
+      assert.deepEqual(steps[15001], [[0, true], [2048, false]])
+    },
   ],
   'tree steps shrink and the build goes alone on a slow card': [
     'pace', { nodes: 60000, ticks: 3, build: 30, each: 0.01 }, ({ failure, steps }) => {
       assert.equal(failure, null)
       const builds = steps.filter((step) => step.built)
-      assert.deepEqual(builds.map(({ count }) => count), [8192, 0, 0])
-      const settled = steps.slice(5).filter((step) => !step.built)
+      assert.deepEqual(builds.map(({ count }) => count), [0, 0, 0])
+      const settled = steps.slice(2).filter((step) => !step.built)
       within('longest step', Math.max(...settled.map(({ took }) => took)), 1, 16)
       const covered = steps.reduce((sum, { count }) => sum + count, 0)
       assert.equal(covered, 180_000)
@@ -281,21 +318,39 @@ const CASES = {
   'tree steps stay large and keep the build on a card that is fast enough': [
     'pace', { nodes: 60000, ticks: 3, build: 2, each: 0.0015 }, ({ failure, steps }) => {
       assert.equal(failure, null)
-      assert.deepEqual(steps.filter(({ start }) => start === 0).map(({ built, count }) => [built, count]), Array(3).fill([true, 8192]))
-      assert.equal(steps.length, 24)
+      const first = steps.filter(({ start }) => start === 0).map(({ built, count }) => [built, count])
+      assert.deepEqual(first, [[true, 0], [false, 2048], [true, 8192], [true, 8192]])
+      assert.equal(steps.length, 26)
     },
   ],
   'tree steps grow back after one slow step': [
-    'pace', { nodes: 60000, ticks: 2, build: 2, each: 0.0015, odd: { 2: 80 } }, ({ failure, steps }) => {
+    'pace', { nodes: 60000, ticks: 2, build: 2, each: 0.0015, odd: { 3: 80 } }, ({ failure, steps }) => {
       assert.equal(failure, null)
-      assert.deepEqual(steps.slice(2, 6).map(({ count }) => count), [8192, 768, 8192, 8192])
+      assert.deepEqual(steps.slice(2, 6).map(({ count }) => count), [8192, 8192, 768, 8192])
     },
   ],
   'a card that is slow at the smallest step is left to the CPU': [
-    'pace', { nodes: 60000, ticks: 3, build: 30, each: 0.1 }, handedOver,
+    'pace', { nodes: 60000, ticks: 3, build: 30, each: 0.1 }, (found) => handedOver(found, 14, 1),
   ],
-  'a card that is slow to build the tree is left to the CPU': [
-    'pace', { nodes: 60000, ticks: 20, build: 150, each: 0.0015 }, handedOver,
+  'a card that is slow to build the tree twice is left to the CPU': [
+    'pace', { nodes: 60000, ticks: 20, build: 150, each: 0.0015 }, (found) => handedOver(found, 12, 2),
+  ],
+  'a card that is slow to build the tree once keeps the work': [
+    'pace', { nodes: 60000, ticks: 4, build: 30, each: 0.0015, odd: { 0: 150 } }, ({ failure }) => assert.equal(failure, null),
+  ],
+  'a card that is slow now and then keeps the work': [
+    'pace', { nodes: 9000, ticks: 3, build: 30, each: 0.1, quickEvery: 8 }, ({ failure, steps }) => {
+      assert.equal(failure, null)
+      within('slow steps', steps.filter(({ count, took }) => count === 256 && took > 16).length, 20, 100)
+    },
+  ],
+  'a busy computer shrinks the steps but keeps the work on a card without times': [
+    'pace', { nodes: 9000, ticks: 3, build: 150, each: 0.1, untimed: true }, ({ failure, steps, waits }) => {
+      assert.equal(failure, null)
+      assert.equal(waits, steps.length)
+      assert.equal(steps.at(-2).count, 256)
+      assert.equal(steps.reduce((sum, { count }) => sum + count, 0), 27_000)
+    },
   ],
   'a card that is slow at comparing pairs is left to the CPU': [
     'pace', { nodes: 15000, ticks: 3, each: 0.1, exact: true }, ({ failure }) => assert.match(String(failure), /too slow/),

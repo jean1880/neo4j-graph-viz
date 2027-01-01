@@ -240,15 +240,18 @@ the card where the browser allows it, by the clock otherwise, and the next is si
 
 Tree steps keep at least 8 192 nodes while those take up to 16 ms, one frame at 60 Hz. An integrated Intel
 GPU needs 4 to 6 ms for them, 14 ms at worst, and would only lose time with shorter ones. Above 16 ms the
-steps shrink, to 256 nodes if need be, and the tree is built in a step of its own. When ten steps that
-cannot get any shorter have been slow (256 nodes over 16 ms, or the build over 100 ms), the CPU goes on
-from the last positions: 256 nodes in 16 ms is about nine times slower than d3 in the worker.
+steps shrink, to 256 nodes if need be, and the tree is built in a step of its own. A graph's first step is
+always the tree alone and its second covers 2 048 nodes, so that a slow card shows itself early.
 
-**The CPU also takes over when positions come back useless**, which means not a number or further out than
-all nodes in a row could push each other. To keep a dense graph from getting there, a node whose links
-together would throw it far past its neighbours takes only a share of their pull. All links pull at once
-here, where d3 applies them one after the other. Below a summed link strength of 2 nothing changes; the
-spread-out 60 000-node graph of the force test peaks at 0.7 with the default settings.
+The CPU goes on from the last positions after ten steps of 256 nodes in a row over 16 ms, about nine times
+slower than d3 in the worker, or after two builds in a row over 100 ms. Only times from the card count
+here: by the clock, a busy computer looks like a slow card.
+
+**Positions can come back useless**, which means not a number or further out than all nodes in a row could
+push each other. All links pull at once here, where d3 applies them one after the other, so a very dense
+graph can swing further out with every tick. The card then starts again from the last good positions with
+the summed link strength of each node limited to 1. If that fails too, the CPU goes on from there. Other
+graphs never meet the limit.
 
 Two traps. Sizing the steps by the clock shrank them whenever the computer was busy, and a million
 nodes went from 15 seconds to more than 90. And an old sort is worse than none: when a dense graph bursts apart

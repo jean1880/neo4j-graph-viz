@@ -18,17 +18,21 @@ export interface GpuLayoutInput {
 }
 
 const WORKGROUP = 256
-const PARAMS_BYTES = 48
+const PARAMS_BYTES = 64
 const STEP_TARGET_MS = 4
 const MIN_TREE_NODES = 8192
+const FIRST_TREE_NODES = 2048
 const FIRST_STEP_PAIRS = 6e7
 const MAX_STEP_NODES = 131_072
 const SLOW_STEP_MS = 16
 const SLOW_BUILD_MS = 100
-const SLOW_STEPS_ALLOWED = 10
+const SLOW_SLICES_ALLOWED = 10
+const SLOW_BUILDS_ALLOWED = 2
 
 const VELOCITY_DECAY = 0.6
 const COLLIDE_STRENGTH = 0.5
+const SAFE_STIFFNESS = 1
+const NO_LIMIT = 1e30
 
 const EXACT_LIMIT = 15_000
 const LARGEST_INPUT = 1e12
@@ -51,11 +55,15 @@ export class GpuLayout {
   private n = 0
   private epoch = 0
   private clock: StepClock | null = null
-  private stepNodes = MIN_TREE_NODES
+  private stepNodes = FIRST_TREE_NODES
+  private untimed = true
   private buildApart = false
-  private slowSteps = 0
+  private slowSlices = 0
+  private slowBuilds = 0
   private reach = 0
+  private maxStiffness = NO_LIMIT
   private latest = new Float32Array(0)
+  private latestAlpha: number | null = null
   private config: GpuLayoutInput | null = null
   private tree: Tree | null = null
   private bindGroup: GPUBindGroup | null = null
@@ -129,9 +137,9 @@ export class GpuLayout {
     return !this.lost
   }
 
-  /** The last positions that came back usable, or the loaded ones; empty when nothing is loaded. */
-  get lastGood(): Float32Array {
-    return this.latest
+  /** The last usable positions with the alpha of their last tick, which is null for the loaded ones; empty when nothing is loaded. */
+  get lastGood(): { positions: Float32Array; alpha: number | null } {
+    return { positions: this.latest, alpha: this.latestAlpha }
   }
 
   /** Replaces the loaded graph and resets velocities, or throws when the GPU cannot lay it out. */
@@ -168,8 +176,12 @@ export class GpuLayout {
     this.n = n
     this.config = input
     this.longestStep = 0
+    this.untimed = true
     this.buildApart = false
-    this.slowSteps = 0
+    this.slowSlices = 0
+    this.slowBuilds = 0
+    this.maxStiffness = NO_LIMIT
+    this.latestAlpha = null
     this.reach = furthest(input)
     if (n === 0) return
     if (Math.ceil(n / WORKGROUP) > device.limits.maxComputeWorkgroupsPerDimension) {
@@ -179,18 +191,12 @@ export class GpuLayout {
     this.stepNodes = wholeGroups(FIRST_STEP_PAIRS / n, WORKGROUP)
     this.latest = input.positions.slice()
 
-    const packed = new Float32Array(n * 4)
-    for (let i = 0; i < n; i++) {
-      packed[i * 4] = input.positions[i * 3]
-      packed[i * 4 + 1] = input.positions[i * 3 + 1]
-      if (input.dimensions === 2) this.latest[i * 3 + 2] = 0
-      packed[i * 4 + 2] = this.latest[i * 3 + 2]
-    }
+    if (input.dimensions === 2) for (let i = 0; i < n; i++) this.latest[i * 3 + 2] = 0
 
     const { offsets, targets, bias } = buildCsr(input.links, n)
 
     const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
-    this.pos = this.make(packed, storage | GPUBufferUsage.COPY_SRC)
+    this.pos = this.make(pack(this.latest), storage | GPUBufferUsage.COPY_SRC)
     this.vel = this.reserve(n * 16, storage)
     const radii = this.make(input.radii, storage)
     const off = this.make(offsets, storage)
@@ -213,7 +219,7 @@ export class GpuLayout {
     })
 
     if (n > this.exactLimit) {
-      this.stepNodes = MIN_TREE_NODES
+      this.stepNodes = FIRST_TREE_NODES
       const graph = {
         pos: this.pos,
         vel: this.vel,
@@ -235,14 +241,33 @@ export class GpuLayout {
     await this.uploaded
     if (epoch !== this.epoch) return null
     this.checkHealth()
-    for (let i = 0; i < alphas.length; i++) {
-      if (this.tree?.stale) {
-        if (i > 0 && !(await this.readBack(epoch))) return null
-        this.tree.reorder(this.latest)
+    let done = 0
+    let saved = 0
+    while (saved < alphas.length) {
+      if (done > saved && (done === alphas.length || this.tree?.stale)) {
+        const usable = await this.readBack(alphas[done - 1], epoch)
+        if (usable === null) return null
+        if (usable) saved = done
+        else this.retreat()
+        done = saved
+        continue
       }
-      if (!(await this.tick(alphas[i], epoch))) return null
+      if (this.tree?.stale) this.tree.reorder(this.latest)
+      if (!(await this.tick(alphas[done], epoch))) return null
+      done++
     }
-    return (await this.readBack(epoch)) ? this.latest.slice() : null
+    return this.latest.slice()
+  }
+
+  /** Puts the last usable positions back on the card, at rest and with limited links, or throws when they were limited already. */
+  private retreat(): void {
+    const { device, pos, vel, latest, n } = this
+    if (!pos || !vel || this.maxStiffness === SAFE_STIFFNESS) {
+      throw new Error('gpu layout: the positions have diverged')
+    }
+    this.maxStiffness = SAFE_STIFFNESS
+    device.queue.writeBuffer(pos, 0, pack(latest))
+    device.queue.writeBuffer(vel, 0, new Float32Array(n * 4))
   }
 
   /** Throws when the device is gone or has refused any of the work. */
@@ -253,28 +278,40 @@ export class GpuLayout {
 
   /** Runs one tick in short steps and reports whether the load is still current. */
   private async tick(alpha: number, epoch: number): Promise<boolean> {
-    if (this.buildApart && !(await this.step(alpha, 0, 0, epoch))) return false
+    let build = this.tree !== null
+    if (build && (this.untimed || this.buildApart)) {
+      if (!(await this.step(alpha, 0, 0, true, epoch))) return false
+      build = false
+    }
     for (let start = 0; start < this.n; ) {
       const count = Math.min(this.stepNodes, this.n - start)
-      if (!(await this.step(alpha, start, count, epoch))) return false
+      if (!(await this.step(alpha, start, count, build, epoch))) return false
+      build = false
       start += count
     }
     return true
   }
 
-  /** Runs one step, or only the tree build for no nodes, sizes the next and reports whether the load is still current. */
-  private async step(alpha: number, start: number, count: number, epoch: number): Promise<boolean> {
+  /** Runs one step, sizes the next and reports whether the load is still current. */
+  private async step(
+    alpha: number,
+    start: number,
+    count: number,
+    build: boolean,
+    epoch: number,
+  ): Promise<boolean> {
     const from = performance.now()
-    this.submitStep(alpha, start, count)
+    this.submitStep(alpha, start, count, build)
     const onCard = this.clock ? await this.clock.read() : null
     if (onCard === null) await this.device.queue.onSubmittedWorkDone()
     if (epoch !== this.epoch) return false
     this.checkHealth()
     const took = onCard ?? performance.now() - from
     this.longestStep = Math.max(this.longestStep, took)
-    this.checkPace(count, took)
+    this.untimed = false
+    if (onCard !== null) this.checkPace(count, onCard)
     if (count > 0 && (start === 0 || count === this.stepNodes)) this.resize(count, took)
-    if (this.tree && start === 0 && took > SLOW_STEP_MS) this.buildApart = true
+    if (build && took > SLOW_STEP_MS) this.buildApart = true
     return true
   }
 
@@ -285,17 +322,20 @@ export class GpuLayout {
     this.stepNodes = wholeGroups(count * scale, large ? MIN_TREE_NODES : WORKGROUP)
   }
 
-  /** Throws when steps that cannot be made shorter have been slow too often. */
+  /** Throws when the card needed too long for several tree builds, or several steps of the smallest size, in a row. */
   private checkPace(count: number, took: number): void {
-    const shortest = count === 0 || this.stepNodes === WORKGROUP
-    if (!shortest || took <= (count === 0 ? SLOW_BUILD_MS : SLOW_STEP_MS)) return
-    if (++this.slowSteps >= SLOW_STEPS_ALLOWED) {
+    if (count === 0) this.slowBuilds = took > SLOW_BUILD_MS ? this.slowBuilds + 1 : 0
+    else {
+      const slow = this.stepNodes === WORKGROUP && took > SLOW_STEP_MS
+      this.slowSlices = slow ? this.slowSlices + 1 : 0
+    }
+    if (this.slowBuilds >= SLOW_BUILDS_ALLOWED || this.slowSlices >= SLOW_SLICES_ALLOWED) {
       throw new Error(`gpu layout: the card is too slow, ${took.toFixed(0)} ms for its shortest step`)
     }
   }
 
-  /** Submits the forces on (tree) or from (exact) one range of nodes, with the tree before the first and the move after the last. */
-  private submitStep(alpha: number, start: number, count: number): void {
+  /** Submits the tree build if asked, the forces on (tree) or from (exact) one range of nodes, and the move after the last. */
+  private submitStep(alpha: number, start: number, count: number, build: boolean): void {
     const { device, config, params, bindGroup, tree, clock } = this
     if (!config || !params || !bindGroup) throw new Error('gpu layout: run before load')
     const words = new ArrayBuffer(PARAMS_BYTES)
@@ -310,6 +350,7 @@ export class GpuLayout {
         config.distanceMax,
         VELOCITY_DECAY,
         COLLIDE_STRENGTH,
+        this.maxStiffness,
       ],
       4,
     )
@@ -318,7 +359,7 @@ export class GpuLayout {
     const encoder = device.createCommandEncoder()
     const pass = encoder.beginComputePass({ timestampWrites: clock?.writes })
     if (tree) {
-      if (count === 0 || (start === 0 && !this.buildApart)) tree.encodeBuild(pass)
+      if (build) tree.encodeBuild(pass)
       if (count > 0) tree.encodeForces(pass, count)
     } else {
       pass.setBindGroup(0, bindGroup)
@@ -335,30 +376,33 @@ export class GpuLayout {
     device.queue.submit([encoder.finish()])
   }
 
-  /** Copies the positions from the GPU into `latest` and reports whether the load is still current, or throws when they are unusable. */
-  private async readBack(epoch: number): Promise<boolean> {
+  /** Saves the positions on the GPU with the alpha that led to them and reports whether they were usable, or null for a replaced load. */
+  private async readBack(alpha: number, epoch: number): Promise<boolean | null> {
     const { device, pos, staging, n, latest } = this
-    if (!pos || !staging) return false
+    if (!pos || !staging) return null
     const copy = device.createCommandEncoder()
     copy.copyBufferToBuffer(pos, 0, staging, 0, n * 16)
     device.queue.submit([copy.finish()])
     try {
       await staging.mapAsync(GPUMapMode.READ)
     } catch (err) {
-      if (epoch !== this.epoch) return false
+      if (epoch !== this.epoch) return null
       throw err
     }
-    if (epoch !== this.epoch) return false
+    if (epoch !== this.epoch) return null
     this.checkHealth()
     const packed = new Float32Array(staging.getMappedRange())
-    if (!allWithin(packed, this.reach)) throw new Error('gpu layout: the positions have diverged')
-    for (let i = 0; i < n; i++) {
-      latest[i * 3] = packed[i * 4]
-      latest[i * 3 + 1] = packed[i * 4 + 1]
-      latest[i * 3 + 2] = packed[i * 4 + 2]
+    const usable = allWithin(packed, this.reach)
+    if (usable) {
+      this.latestAlpha = alpha
+      for (let i = 0; i < n; i++) {
+        latest[i * 3] = packed[i * 4]
+        latest[i * 3 + 1] = packed[i * 4 + 1]
+        latest[i * 3 + 2] = packed[i * 4 + 2]
+      }
     }
     staging.unmap()
-    return true
+    return usable
   }
 
   /** Frees everything held for the loaded graph, but not the device and the pipelines. */
@@ -421,6 +465,18 @@ function furthest({ positions, radii, distanceMax, linkDist, charge }: GpuLayout
   const widest = radii.reduce((most, radius) => Math.max(most, radius), 0)
   const row = radii.length * (distanceMax + linkDist + 2 * widest)
   return 10 * start + row + 1e4 * Math.abs(charge)
+}
+
+/** Returns packed xyz positions with a fourth, empty number after each. */
+function pack(positions: Float32Array): Float32Array<ArrayBuffer> {
+  const n = positions.length / 3
+  const packed = new Float32Array(n * 4)
+  for (let i = 0; i < n; i++) {
+    packed[i * 4] = positions[i * 3]
+    packed[i * 4 + 1] = positions[i * 3 + 1]
+    packed[i * 4 + 2] = positions[i * 3 + 2]
+  }
+  return packed
 }
 
 /** Returns whether every number is finite and no further from zero than the limit. */
