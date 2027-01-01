@@ -9,6 +9,7 @@ import {
   forceZ,
   type Simulation,
 } from 'd3-force-3d'
+import { settleAround, type Anchors } from './around'
 import { GpuLayout } from './gpu/gpuLayout'
 import type { LayoutSettings } from './settings'
 
@@ -34,6 +35,7 @@ import type { LayoutSettings } from './settings'
  * buffers, draw.
  */
 
+/** A graph to settle; with `anchors`, the fixed nodes stay and only the others move. */
 interface StartMessage {
   type: 'start'
   /** Packed xyz, three floats per node. */
@@ -47,6 +49,7 @@ interface StartMessage {
   settings: LayoutSettings
   /** Run every tick at once and post a single result — the reduced-motion path. */
   immediate: boolean
+  anchors?: Anchors | null
   run: number
 }
 
@@ -64,6 +67,8 @@ interface WorkerNode {
 const ALPHA = 0.35
 const ALPHA_DECAY = 0.045
 const ALPHA_MIN = 0.006
+const REACH = 1.5
+const PAUSE_MS = 50
 
 /** Fixed tuning that is not user-facing; mirrors `simulation.ts`. */
 const TUNING = {
@@ -112,6 +117,32 @@ function alphaSchedule(): number[] {
     out.push(a)
   }
   return out
+}
+
+/** Finds room for the nodes that are new among the anchored ones, which stay where they are. */
+async function startAround(msg: StartMessage, anchors: Anchors) {
+  const mine = generation
+  const { dist, settings, dimensions } = msg
+  const linkDist = dist * settings.linkDistance
+  const forces = {
+    charge: (-(dist * dist) / TUNING[dimensions].chargeDivisor) * settings.repel,
+    linkDist,
+    linkStrength: settings.linkForce,
+    reach: linkDist * REACH,
+  }
+  const t0 = performance.now()
+  let shown = t0
+  let positions = msg.positions
+  const ticks = settleAround(positions, msg.radii, msg.links, anchors, dimensions, forces, alphaSchedule())
+  for (positions of ticks) {
+    if (performance.now() - shown < PAUSE_MS) continue
+    if (!msg.immediate) ctx.postMessage({ type: 'tick', run, positions: positions.slice() })
+    await new Promise((resolve) => setTimeout(resolve))
+    if (mine !== generation) return
+    shown = performance.now()
+  }
+  ctx.postMessage({ type: 'end', run, positions }, [positions.buffer])
+  console.info(`[layout] around · ${positions.length / 3} nodes · ${(performance.now() - t0).toFixed(0)} ms`)
 }
 
 const GPU_BATCH = 4
@@ -268,6 +299,7 @@ function start(msg: StartMessage) {
     ctx.postMessage({ type: 'end', run, positions: msg.positions }, [msg.positions.buffer])
     return
   }
+  if (msg.anchors) return void startAround(msg, msg.anchors)
   // The GPU attempt owns the buffers it is given, so the CPU fallback re-reads them from the
   // message — which is why `startGpu` must not transfer anything it might hand back.
   void startGpu(msg, n).then((alpha) => {

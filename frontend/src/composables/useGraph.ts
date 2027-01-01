@@ -1,6 +1,7 @@
 import { computed, markRaw, ref, shallowRef, watch } from 'vue'
-import { apiFetch } from '../api'
+import { apiFetch, apiUrl } from '../api'
 import { decodeGraph, readGraph } from '../graph/binary'
+import { openShelf } from '../graph/steady'
 import { searchVisible } from './useSearch'
 import { dimensions } from './useViewMode'
 import type {
@@ -193,9 +194,9 @@ export function useGraph() {
   /**
    * Fetch the graph. `refresh` bypasses the server's cache (`?refresh=1`) — without it a
    * reload just re-reads the same cached payload, so there would be no way to see new data
-   * until the server TTL expired.
+   * until the server TTL expired. `newLayout` has the server lay everything out again.
    */
-  async function load(opts: { refresh?: boolean } = {}) {
+  async function load(opts: { refresh?: boolean; newLayout?: boolean } = {}) {
     if (loading.value) return
     loading.value = true
     error.value = null
@@ -205,7 +206,11 @@ export function useGraph() {
       // computation, not a projection — so the mode is part of the request.
       const params: Record<string, string> = { dims: String(dimensions.value), format: 'binary' }
       if (opts.refresh) params.refresh = '1'
+      if (opts.newLayout) params.layout = 'new'
       const res = await apiFetch('api/graph', params)
+      if (res.status === 429) {
+        throw new Error(`the last new layout is too recent, try again in ${res.headers.get('retry-after') ?? 'a few'} s`)
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const body = await readGraph(res)
       const t1 = performance.now()
@@ -221,7 +226,11 @@ export function useGraph() {
         // World radius is derived from the layout scale in buildBuffers, once it is known.
         n.rw = 0
         n.z ??= 0
+        n.hx = n.x
+        n.hy = n.y
+        n.hz = n.z
       }
+      await openShelf(apiUrl('api/graph', { dims: params.dims }), nodes)
       const t3 = performance.now()
 
       data.value = markRaw({ nodes, links: parsed.links })

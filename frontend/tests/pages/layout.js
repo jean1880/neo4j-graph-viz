@@ -612,7 +612,47 @@ async function work(_, { nodes, spoiled, stop, goodResults, linked }) {
   return found
 }
 
+/** Settles a graph on the card through the page's own code, adds nodes, and returns how far the others moved here and in a later page. */
+async function steady(_, { nodes, added, dimensions }) {
+  const { createSimulation } = await import('/src/graph/simulation.ts')
+  const { DEFAULT_SETTINGS } = await import('/src/graph/settings.ts')
+  const page = await import('/src/graph/steady.ts')
+  const later = await import('/src/graph/steady.ts?later')
+  const graph = makeGraph(nodes + added, true, dimensions)
+  const shelf = `${dimensions}D`
+  const load = (count) =>
+    Array.from({ length: count }, (_, i) => {
+      const [x, y, z] = graph.positions.subarray(i * 3, i * 3 + 3)
+      return { id: `${i}`, x, y, z, hx: x, hy: y, hz: z, rw: 4 }
+    })
+  const links = (count) =>
+    Array.from({ length: count * 3 }, (_, e) => ({ source: `${e % count}`, target: `${graph.links[e * 2 + 1] % nodes}` }))
+  const settle = async (loaded) => {
+    await page.openShelf(shelf, loaded)
+    await new Promise((resolve) => {
+      const simulation = createSimulation({ onTick() {}, onEnd: resolve }, (end) => end)
+      simulation.start(loaded, links(loaded.length), dimensions, graph.dist)
+    })
+    return loaded
+  }
+  const before = await settle(load(nodes))
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  const fresh = load(nodes + added)
+  await later.openShelf(shelf, fresh)
+  const plan = later.planSettle(fresh, dimensions, later.forcesOf(DEFAULT_SETTINGS[dimensions]))
+  const after = await settle(load(nodes + added))
+  const farthest = (at) => Math.max(...before.map(({ x, y, z }, i) => Math.hypot(...[x, y, z].map((c, axis) => c - at(i)[axis]))))
+  return {
+    settled: farthest((i) => graph.positions.subarray(i * 3, i * 3 + 3)),
+    here: farthest((i) => [after[i].x, after[i].y, after[i].z]),
+    later: farthest((i) => plan.positions.subarray(i * 3, i * 3 + 3)),
+    stay: plan.anchors?.fixed.reduce((sum, mark) => sum + mark, 0),
+    finite: after.every(({ x, y, z }) => [x, y, z].every(Number.isFinite)),
+  }
+}
+
 const jobs = {
+  steady,
   compareForces,
   settle,
   dense,

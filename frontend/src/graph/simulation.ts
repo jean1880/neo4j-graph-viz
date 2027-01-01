@@ -1,5 +1,7 @@
 import type { GraphLink, GraphNode } from '../types'
+import { searchVisible } from '../composables/useSearch'
 import { DEFAULT_SETTINGS, type LayoutSettings } from './settings'
+import { forcesOf, planSettle, shelve } from './steady'
 
 /**
  * The client-side polish pass over the server's layout — **driven from a Web Worker.**
@@ -67,6 +69,7 @@ export function createSimulation(
    *  otherwise write positions into whatever graph is loaded now. */
   let active: GraphNode[] | null = null
   let current = 0
+  let forces: string | null = null
 
   worker.onmessage = (e: MessageEvent<WorkerMessage>) => {
     const { type, run, positions } = e.data
@@ -81,6 +84,7 @@ export function createSimulation(
     if (type === 'end') {
       running = false
       active = null
+      if (forces !== null) shelve(nodes, forces)
       cb.onEnd()
     } else {
       cb.onTick()
@@ -105,17 +109,16 @@ export function createSimulation(
     if (nodes.length < 2) return
 
     const index = new Map<string, number>()
-    const positions = new Float32Array(nodes.length * 3)
     const radii = new Float32Array(nodes.length)
     for (let i = 0; i < nodes.length; i++) {
       const node = nodes[i]
       index.set(node.id, i)
-      positions[i * 3] = node.x
-      positions[i * 3 + 1] = node.y
-      positions[i * 3 + 2] = dimensions === 3 ? (node.z ?? 0) : 0
       // Snapshotted here rather than read live in the worker: see the note on the collide force.
       radii[i] = node.rw * 1.1
     }
+    const searching = searchVisible.value !== null
+    forces = searching ? null : forcesOf(settings)
+    const { positions, anchors } = planSettle(nodes, dimensions, forces)
 
     // Index pairs, so no string crosses the boundary and the worker needs no id map.
     const pairs = new Int32Array(links.length * 2)
@@ -162,6 +165,7 @@ export function createSimulation(
         dist,
         settings: plain,
         immediate,
+        anchors,
         run: current,
       },
       // `links2` may be a view onto `pairs`; transfer the backing buffer once.

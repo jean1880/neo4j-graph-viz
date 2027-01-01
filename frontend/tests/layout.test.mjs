@@ -154,6 +154,12 @@ function handedOver({ failure, steps, kept, finite }, mostSteps, builds) {
 }
 
 const CASES = {
+  'known nodes stay when others are added, also in a later page': [
+    'steady', { nodes: 3000, added: 30, dimensions: 2 }, ({ settled, here, later, stay, finite }) => {
+      within('settled', settled, 10, 100_000)
+      assert.deepEqual({ here, later, stay, finite }, { here: 0, later: 0, stay: 3000, finite: true })
+    },
+  ],
   'the exact method agrees with the reference': [
     'compareForces', { nodes: 40000, clustered: true, exact: true }, sameForces,
   ],
@@ -394,6 +400,7 @@ const CASES = {
 }
 
 const IN_3D = {
+  'known nodes stay when others are added, also in a later page': {},
   'the exact method agrees with the reference': { nodes: 20000 },
   'the exact method may split its work anywhere': {},
   '60,000 spread nodes get the forces of all pairs': {},
