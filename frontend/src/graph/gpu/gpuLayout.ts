@@ -29,6 +29,7 @@ const COLLIDE_STRENGTH = 0.5
 
 const EXACT_LIMIT = 15_000
 const LARGEST_INPUT = 1e12
+const LARGEST_RADIUS = 65_504
 
 /** The force settle on the GPU, split into short steps so that other programs keep the card. */
 export class GpuLayout {
@@ -366,12 +367,13 @@ export class GpuLayout {
   }
 }
 
-/** Throws unless every number is finite and small enough for its square to be summed. */
+/** Throws unless every number is finite and small enough for its square to be summed, and every radius for a half. */
 function checkInput(input: GpuLayoutInput): void {
   const { charge, linkDist, linkStrength, centre, distanceMax } = input
   const usable = (value: number) => Math.abs(value) <= LARGEST_INPUT
+  const fits = (radius: number) => radius >= 0 && radius <= LARGEST_RADIUS
   const settings = [charge, linkDist, linkStrength, centre, distanceMax]
-  if (!settings.every(usable) || !input.positions.every(usable) || !input.radii.every(usable)) {
+  if (!settings.every(usable) || !input.positions.every(usable) || !input.radii.every(fits)) {
     throw new Error('gpu layout: the input has a number that is missing or too large')
   }
 }

@@ -218,7 +218,10 @@ async function refuse(gpu, { nodes }) {
       failures[`${name} ${part}`] = await failureOf(() => gpu.load(graph))
     }
   }
-  failures['nan charge'] = await failureOf(() => gpu.load({ ...withoutLinks(nodes), charge: NaN }))
+  const wide = withoutLinks(nodes)
+  wide.radii[1] = 70_000
+  failures['wide radius'] = await failureOf(() => gpu.load(wide))
+  failures['nan charge'] =await failureOf(() => gpu.load({ ...withoutLinks(nodes), charge: NaN }))
   return { failures }
 }
 

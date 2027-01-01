@@ -178,7 +178,7 @@ const CASES = {
   ],
   'unusable numbers are refused': [
     'refuse', { nodes: 100 }, ({ failures }) => {
-      assert.equal(Object.keys(failures).length, 7)
+      assert.equal(Object.keys(failures).length, 8)
       for (const [name, failure] of Object.entries(failures)) assert.match(String(failure), /too large/, name)
     },
   ],

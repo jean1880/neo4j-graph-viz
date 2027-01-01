@@ -15,10 +15,18 @@ struct Box {
   high: vec4<f32>,
 };
 
+// The nodes of a cell: how many, mean and deviation of their radii as two halves, largest radius and mean squared distance.
+struct Mass {
+  count: f32,
+  radii: u32,
+  largest: f32,
+  spread: f32,
+};
+
 @group(0) @binding(7) var<storage, read> order: array<u32>;
 @group(0) @binding(8) var<storage, read_write> sorted: array<vec4<f32>>;
 @group(0) @binding(9) var<storage, read_write> cells: array<vec4<f32>>;
-@group(0) @binding(10) var<storage, read_write> mass: array<vec4<f32>>;
+@group(0) @binding(10) var<storage, read_write> mass: array<Mass>;
 @group(0) @binding(11) var<storage, read_write> boxes: array<Box>;
 @group(1) @binding(0) var<uniform> level: Level;
 @group(1) @binding(1) var<uniform> levels: Levels;
@@ -37,7 +45,7 @@ struct Sums {
   radiusSquares: f32,
 };
 
-// Writes a cell: centre and reach, then count, radius mean and deviation, largest radius and mean squared distance.
+// Writes a cell's centre and reach, its mass and its box.
 fn writeCell(out: u32, origin: vec3<f32>, sums: Sums, box: Box) {
   let offset = sums.place / sums.count;
   let centre = origin + offset;
@@ -46,7 +54,7 @@ fn writeCell(out: u32, origin: vec3<f32>, sums: Sums, box: Box) {
   let deviation = sqrt(max(sums.radiusSquares / sums.count - mean * mean, 0.0));
   let spread = max(sums.placeSquares / sums.count - dot(offset, offset), 0.0);
   cells[out] = vec4<f32>(centre, reach);
-  mass[out] = vec4<f32>(sums.count, bitcast<f32>(pack2x16float(vec2<f32>(mean, deviation))), box.high.w, spread);
+  mass[out] = Mass(sums.count, pack2x16float(vec2<f32>(mean, deviation)), box.high.w, spread);
   boxes[out] = box;
 }
 
@@ -137,14 +145,14 @@ fn parents(@builtin(global_invocation_id) gid: vec3<u32>) {
   var sums = Sums();
   for (var k = start; k < end; k = k + 1u) {
     let m = mass[k];
-    let radii = unpack2x16float(bitcast<u32>(m.y));
+    let radii = unpack2x16float(m.radii);
     let place = cells[k].xyz - origin;
     box = Box(min(box.low, boxes[k].low), max(box.high, boxes[k].high));
-    sums.count += m.x;
-    sums.place += place * m.x;
-    sums.placeSquares += (m.w + dot(place, place)) * m.x;
-    sums.radii += radii.x * m.x;
-    sums.radiusSquares += dot(radii, radii) * m.x;
+    sums.count += m.count;
+    sums.place += place * m.count;
+    sums.placeSquares += (m.spread + dot(place, place)) * m.count;
+    sums.radii += radii.x * m.count;
+    sums.radiusSquares += dot(radii, radii) * m.count;
   }
   writeCell(level.first + gid.x, origin, sums, box);
 }
@@ -177,15 +185,15 @@ fn treeForces(@builtin(global_invocation_id) gid: vec3<u32>) {
     let l2 = dot(d, d);
     let l = sqrt(l2);
 
-    if (!(l - cell.w > max(P.distanceMax, ri + m.z))) {
-      let radii = unpack2x16float(bitcast<u32>(m.y));
+    if (!(l - cell.w > max(P.distanceMax, ri + m.largest))) {
+      let radii = unpack2x16float(m.radii);
       let opening = select(limits.x, limits.y, abs(l - P.distanceMax) < cell.w);
       if (depth > 0u && cell.w < 1e-3 && l2 < 1e-6) {
-        let others = m.x - select(0.0, 1.0, slot >> (LEAF_BITS + 2u * depth) == at);
+        let others = m.count - select(0.0, 1.0, slot >> (LEAF_BITS + 2u * depth) == at);
         acc = acc + scatter(i) * filled(others) * ((ri + radii.x) * P.collideStrength - charge);
       } else if (l2 >= 1e-6 && cell.w < opening * l) {
-        acc = acc - d * (charge * m.x * cellPull(l, m.w / f32(P.dims)));
-        acc = acc + d * (m.x * meanOverlap(ri - l, radii, m.z) / l * P.collideStrength);
+        acc = acc - d * (charge * m.count * cellPull(l, m.spread / f32(P.dims)));
+        acc = acc + d * (m.count * meanOverlap(ri - l, radii, m.largest) / l * P.collideStrength);
       } else if (depth > 0u) {
         depth = depth - 1u;
         at = at * 4u;
