@@ -1,10 +1,10 @@
 import type { GraphLink, RawGraphNode } from '../types'
 
-/** Version of the binary graph format this page reads. */
 export const FORMAT_VERSION = 1
 
 const MAGIC = 0x4256474e
 const HEADER_WORDS = 12
+const HEADER_BYTES = HEADER_WORDS * 4
 const CHECKSUM_WORD = 3
 
 /** A graph as it arrives, before the page stamps its own fields on the nodes. */
@@ -13,9 +13,52 @@ export interface RawGraph {
   links: GraphLink[]
 }
 
+/** The sizes a reply declares in its first bytes. */
+interface Header {
+  total: number
+  sum: number
+  nodes: number
+  links: number
+  axes: number
+  kinds: number
+  idBytes: number
+  nameBytes: number
+  kindBytes: number
+}
+
 /** Builds the error for a reply whose contents do not add up. */
 function damaged(what: string): Error {
   return new Error(`The graph reply is damaged (${what}). Try again.`)
+}
+
+/** Builds the error for a reply that ended early. */
+function cutOff(size: number, total: number): Error {
+  return new Error(`The graph reply was cut off (${size} of ${total} bytes). Try again.`)
+}
+
+/** Rounds a byte count up to a whole word. */
+function padded(bytes: number): number {
+  return Math.ceil(bytes / 4) * 4
+}
+
+/** Reads the header and throws unless its counts fit the size it declares. */
+function readHeader(words: Uint32Array): Header {
+  const [magic, version, total, sum, nodes, links, axes, kinds, idBytes, nameBytes, kindBytes] =
+    words
+  if (magic !== MAGIC) throw damaged('it is not a graph')
+  if (version !== FORMAT_VERSION) {
+    throw new Error(
+      `This page reads graph format ${FORMAT_VERSION}, but the server sent format ${version}. ` +
+        'Reload the page; if that does not help, the page and the server need the same version.',
+    )
+  }
+  const expected =
+    (HEADER_WORDS + nodes * (axes + 5) + links * 3 + kinds) * 4 +
+    padded(idBytes) +
+    padded(nameBytes) +
+    padded(kindBytes)
+  if ((axes !== 2 && axes !== 3) || total !== expected) throw damaged('its lengths do not add up')
+  return { total, sum, nodes, links, axes, kinds, idBytes, nameBytes, kindBytes }
 }
 
 /** Hashes every word of the reply except the checksum word itself. */
@@ -57,31 +100,16 @@ function splitText(bytes: Uint8Array, lengths: Uint32Array, what: string): strin
 /** Decodes a binary graph reply, or throws without returning any part of it. */
 export function decodeGraph(buffer: ArrayBuffer): RawGraph {
   const size = buffer.byteLength
-  if (size < HEADER_WORDS * 4) throw new Error('The graph reply was cut off. Try again.')
-  const header = new Uint32Array(buffer, 0, HEADER_WORDS)
-  const [magic, version, total, sum, n, m, axes, k, idBytes, nameBytes, kindBytes] = header
-  if (magic !== MAGIC) throw damaged('it is not a graph')
-  if (version !== FORMAT_VERSION) {
-    throw new Error(
-      `This page reads graph format ${FORMAT_VERSION}, but the server sent format ${version}. ` +
-        'Reload the page; if that does not help, the page and the server need the same version.',
-    )
+  if (size < HEADER_BYTES) throw cutOff(size, HEADER_BYTES)
+  const header = readHeader(new Uint32Array(buffer, 0, HEADER_WORDS))
+  const { nodes: n, links: m, axes, kinds: k } = header
+  if (size < header.total) throw cutOff(size, header.total)
+  if (size > header.total) throw damaged('it is longer than it says')
+  if (checksum(new Uint32Array(buffer)) !== header.sum) {
+    throw damaged('its checksum does not match')
   }
-  if (size < total) {
-    throw new Error(`The graph reply was cut off (${size} of ${total} bytes). Try again.`)
-  }
-  const padded = (bytes: number) => Math.ceil(bytes / 4) * 4
-  const expected =
-    (HEADER_WORDS + n * (axes + 5) + m * 3 + k) * 4 +
-    padded(idBytes) +
-    padded(nameBytes) +
-    padded(kindBytes)
-  if ((axes !== 2 && axes !== 3) || size !== total || size !== expected) {
-    throw damaged('its lengths do not add up')
-  }
-  if (checksum(new Uint32Array(buffer)) !== sum) throw damaged('its checksum does not match')
 
-  let at = HEADER_WORDS * 4
+  let at = HEADER_BYTES
   const take = (count: number) => {
     const part = new Uint32Array(buffer, at, count)
     at += count * 4
@@ -104,13 +132,17 @@ export function decodeGraph(buffer: ArrayBuffer): RawGraph {
   const nameLengths = take(n)
   const kindLengths = take(k)
 
+  for (let i = 0; i < positions.length; i++) {
+    if (!Number.isFinite(positions[i])) throw damaged('a position is not a number')
+  }
   checkIndices(labels, k, 'a label')
   checkIndices(groups, k, 'a group')
   checkIndices(types, k, 'a relationship type')
   checkIndices(ends, n, 'a relationship end')
-  const ids = splitText(text(idBytes), idLengths, 'node ids')
-  const names = splitText(text(nameBytes), nameLengths, 'node names')
-  const kinds = splitText(text(kindBytes), kindLengths, 'type names')
+  const ids = splitText(text(header.idBytes), idLengths, 'node ids')
+  const names = splitText(text(header.nameBytes), nameLengths, 'node names')
+  const kinds = splitText(text(header.kindBytes), kindLengths, 'type names')
+  if (new Set(ids).size !== n) throw damaged('two nodes have the same id')
 
   const nodes = new Array<RawGraphNode>(n)
   for (let i = 0; i < n; i++) {
@@ -132,6 +164,32 @@ export function decodeGraph(buffer: ArrayBuffer): RawGraph {
   return { nodes, links }
 }
 
+/** Collects a reply, stopping at the first byte beyond the size its header declares. */
+async function collect(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<ArrayBuffer> {
+  const head = new Uint8Array(HEADER_BYTES)
+  let body: Uint8Array<ArrayBuffer> | null = null
+  let size = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    let chunk = value
+    if (!body) {
+      const part = chunk.subarray(0, HEADER_BYTES - size)
+      head.set(part, size)
+      size += part.length
+      chunk = chunk.subarray(part.length)
+      if (size < HEADER_BYTES) continue
+      body = new Uint8Array(readHeader(new Uint32Array(head.buffer)).total)
+      body.set(head)
+    }
+    if (size + chunk.length > body.length) throw damaged('it is longer than it says')
+    body.set(chunk, size)
+    size += chunk.length
+  }
+  if (!body || size < body.length) throw cutOff(size, body?.length ?? HEADER_BYTES)
+  return body.buffer
+}
+
 /** Returns the body of a successful `/api/graph?format=binary` response, or throws when it is not one. */
 export async function readGraph(res: Response): Promise<ArrayBuffer> {
   const type = res.headers.get('content-type') ?? ''
@@ -144,5 +202,12 @@ export async function readGraph(res: Response): Promise<ArrayBuffer> {
   if (!type.startsWith('application/octet-stream')) {
     throw new Error(`The server sent ${type || 'an unknown type'} instead of a graph.`)
   }
-  return res.arrayBuffer()
+  if (!res.body) throw cutOff(0, HEADER_BYTES)
+  const reader = res.body.getReader()
+  try {
+    return await collect(reader)
+  } catch (error) {
+    void reader.cancel().catch(() => {})
+    throw error
+  }
 }

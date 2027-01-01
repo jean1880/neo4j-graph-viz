@@ -69,7 +69,7 @@ fn assert_stored(name: &str, actual: &[u8]) {
 #[test]
 fn stored_samples_match_what_the_server_sends() {
     let graph = sample();
-    assert_stored("graph.json", &serde_json::to_vec(&graph).unwrap());
+    assert_stored("sample.json", &serde_json::to_vec(&graph).unwrap());
     assert_stored("graph-2d.bin", &encode(&graph, 2).unwrap());
     assert_stored("graph-3d.bin", &encode(&graph, 3).unwrap());
 }

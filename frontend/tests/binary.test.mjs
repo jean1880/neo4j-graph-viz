@@ -21,7 +21,7 @@ const bytesOf = (name) => Uint8Array.from(sample(name))
 
 /** The JSON reply, with coordinates rounded to the 32 bits the server computed. */
 function fromJson(dims) {
-  const graph = JSON.parse(sample('graph.json').toString())
+  const graph = JSON.parse(sample('sample.json').toString())
   for (const n of graph.nodes) {
     n.x = Math.fround(n.x)
     n.y = Math.fround(n.y)
@@ -138,9 +138,71 @@ test('lengths and indices are refused even when the checksum is valid', () => {
     ['link end', ends, nodes, /relationship end out of range/],
     ['link type', types, 99, /relationship type out of range/],
     ['id length', idLengths, 6, /wrong length/],
+    ['position', body, 0x7fc00000, /position is not a number/],
   ]) {
     assert.throws(() => binary.decodeGraph(withWord(index, value).buffer), message, name)
   }
+})
+
+test('two nodes with the same id are refused', () => {
+  const bytes = bytesOf('graph-2d.bin')
+  const at = Buffer.from(bytes).indexOf('4:a:1')
+  bytes[at + 4] = '0'.charCodeAt(0)
+  assert.throws(() => binary.decodeGraph(reseal(bytes).buffer), /same id/)
+})
+
+test('a reply longer than it says is stopped as it arrives', async () => {
+  const whole = bytesOf('graph-2d.bin')
+  let sent = 0
+  let cancelled = false
+  const endless = new ReadableStream({
+    pull(stream) {
+      sent++
+      stream.enqueue(whole.slice())
+    },
+    cancel() {
+      cancelled = true
+    },
+  })
+  answer(endless)
+  await store.load()
+  assert.match(store.error.value, /longer than it says/)
+  assert.ok(cancelled)
+  assert.ok(sent <= 4, ` pieces read`)
+})
+
+test('counts that do not fit the declared size are refused before the rest arrives', async () => {
+  let sent = 0
+  const head = withWord(4, 0x0fffffff).slice(0, HEADER_BYTES)
+  answer(
+    new ReadableStream({
+      pull(stream) {
+        sent++
+        stream.enqueue(head)
+      },
+    }),
+  )
+  await store.load()
+  assert.match(store.error.value, /lengths do not add up/)
+  assert.ok(sent <= 3, ` pieces read`)
+})
+
+test('a reply that arrives in small pieces is read whole', async () => {
+  const whole = bytesOf('graph-2d.bin')
+  let at = 0
+  answer(
+    new ReadableStream({
+      pull(stream) {
+        if (at >= whole.length) return stream.close()
+        stream.enqueue(whole.slice(at, (at += 7)))
+      },
+    }),
+  )
+  const shown = store.data.value
+  await store.load()
+  assert.equal(store.error.value, null)
+  assert.notEqual(store.data.value, shown)
+  assert.equal(store.data.value.nodes.length, 3)
 })
 
 test('a failed load shows an error and leaves the graph on screen alone', async () => {
@@ -149,7 +211,7 @@ test('a failed load shows an error and leaves the graph on screen alone', async 
   for (const [body, type, message] of [
     [whole.slice(0, whole.length - 8), undefined, /cut off/],
     [withWord(1, 2), undefined, /reads graph format 1, but the server sent format 2/],
-    [sample('graph.json'), 'application/json', /server is older than this page/],
+    [sample('sample.json'), 'application/json', /server is older than this page/],
     ['<html></html>', 'text/html', /sent text\/html instead of a graph/],
   ]) {
     answer(body, type)

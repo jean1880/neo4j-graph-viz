@@ -4,13 +4,9 @@ use anyhow::{Context, Result};
 
 use super::model::GraphData;
 
-/// First four bytes of every binary graph reply.
 const MAGIC: [u8; 4] = *b"NGVB";
-/// Version of the binary graph format; the page refuses any other.
 pub const FORMAT_VERSION: u32 = 1;
-/// Number of 32-bit words in the header.
 const HEADER_WORDS: usize = 12;
-/// Position of the checksum word in the header.
 const CHECKSUM_WORD: usize = 3;
 
 /// Distinct strings in first-seen order, each with its index.
