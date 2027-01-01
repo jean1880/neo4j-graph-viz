@@ -19,10 +19,12 @@ after(() => vite.close())
 
 const stored = new Map()
 
+let readingMs = 0
+
 /** Answers a database request with a result on a later turn. */
-function answer(result) {
+function answer(result, afterMs = 0) {
   const request = { result }
-  setTimeout(() => request.onsuccess?.())
+  setTimeout(() => request.onsuccess?.(), afterMs)
   return request
 }
 
@@ -32,7 +34,7 @@ const database = {
   transaction() {
     const transaction = {
       objectStore: () => ({
-        get: (name) => answer(structuredClone(stored.get(name))),
+        get: (name) => answer(structuredClone(stored.get(name)), readingMs),
         put: (value, name) => {
           stored.set(name, structuredClone(value))
           setTimeout(() => transaction.oncomplete?.())
@@ -205,6 +207,32 @@ test('a page opened later finds the positions of an earlier one', async () => {
     await settle(await load('before', 2, name))
     assert.equal(messages.at(-1).anchors, null)
   }
+})
+
+test('positions that could not be read in time are not overwritten', async () => {
+  await settle(await load('before', 2, 'prompt'))
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  const shelf = stored.get('prompt')
+  stored.set('slow', { ...shelf, numbers: shelf.numbers.map((at, k) => (k % 6 < 3 ? at : at + 500)) })
+  const kept = structuredClone(stored.get('slow'))
+  readingMs = 1300
+  try {
+    for (const name of ['slow', 'slow and empty']) {
+      await settle(await load('before', 2, name))
+      assert.equal(messages.at(-1).anchors, null)
+    }
+    await new Promise((resolve) => setTimeout(resolve, 600))
+  } finally {
+    readingMs = 0
+  }
+  assert.deepEqual(stored.get('slow'), kept)
+  assert.deepEqual(stored.get('slow and empty'), shelf)
+
+  const again = await settle(await load('after', 2, 'slow'))
+  assert.equal(messages.at(-1).anchors.fixed.reduce((sum, mark) => sum + mark, 0), 1000)
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.ok(again.size === 1010)
+  assert.deepEqual(stored.get('slow'), kept)
 })
 
 test('a refresh keeps what a slider made of the picture', async () => {

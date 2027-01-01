@@ -22,6 +22,7 @@ const DATABASE = 'graph-viz.settled.v1'
 const PATIENCE_MS = 1000
 
 const shelves = new Map<string, Shelf>()
+const overdue = new Map<string, Promise<boolean>>()
 let open = ''
 
 /** Names the forces that shaped a layout, so that positions from other forces are not mixed in. */
@@ -148,10 +149,14 @@ function isShelf(value: unknown): value is Shelf {
   )
 }
 
-/** Reads a shelf that an earlier page stored; gives up rather than hold up the graph. */
+/** Reads a shelf that an earlier page stored; gives up rather than hold up the graph, and then protects what is stored. */
 async function readShelf(name: string): Promise<Shelf | null> {
-  const late = new Promise<null>((resolve) => setTimeout(() => resolve(null), PATIENCE_MS))
-  return Promise.race([late, fetchShelf(name)])
+  const reading = fetchShelf(name)
+  const late = new Promise<'late'>((resolve) => setTimeout(() => resolve('late'), PATIENCE_MS))
+  const found = await Promise.race([late, reading])
+  if (found !== 'late') return found
+  overdue.set(name, reading.then((shelf) => shelf !== null))
+  return null
 }
 
 /** Reads a shelf from the database, or returns null when there is no usable one. */
@@ -172,8 +177,9 @@ async function fetchShelf(name: string): Promise<Shelf | null> {
   })
 }
 
-/** Stores a shelf for later pages; without a database the positions last as long as this page. */
+/** Stores a shelf for later pages, unless an older one came too late for this page; without a database the positions last as long as this page. */
 async function writeShelf(name: string, shelf: Shelf): Promise<void> {
+  if (await overdue.get(name)) return
   const database = await openDatabase()
   if (!database) return
   try {
