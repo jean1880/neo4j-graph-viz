@@ -47,7 +47,7 @@ interface StartMessage {
   dimensions: 2 | 3
   dist: number
   settings: LayoutSettings
-  /** Run every tick at once and post a single result — the reduced-motion path. */
+  /** Run every tick at once and post a single result, after the known nodes' places if there are any — the reduced-motion path. */
   immediate: boolean
   anchors?: Anchors | null
   run: number
@@ -126,7 +126,7 @@ async function startAround(msg: StartMessage, anchors: Anchors) {
   const t0 = performance.now()
   const { fixed } = anchors
   msg.positions = placeNew(msg.positions, msg.links, anchors)
-  if (!msg.immediate) ctx.postMessage({ type: 'tick', run, positions: msg.positions.slice() })
+  ctx.postMessage({ type: 'tick', run, positions: msg.positions.slice() })
 
   const free = countFree(fixed)
   const alpha = free > FEW_FREE ? await startGpu(msg, fixed.length, fixed) : ALPHA

@@ -143,6 +143,23 @@ for (const dimensions of [2, 3]) {
     assert.equal(new Set([...now.values()].map(String)).size, 1010)
   })
 
+  test(`known nodes are in place at once, also with reduced motion, in ${dimensions}D`, async () => {
+    const before = await settle(await load('before', dimensions, `once${dimensions}`))
+    const { nodes, links, dist } = await load('after', dimensions, `once${dimensions}`)
+    const places = () => new Map(nodes.map(({ id, x, y, z }) => [id, [x, y, z]]))
+    const shown = []
+    await new Promise((resolve) => {
+      const simulation = createSimulation({ onTick: () => shown.push(places()), onEnd: resolve }, linkEnd)
+      simulation.start(nodes, links, dimensions, dist)
+      assert.equal(shown.length, 1)
+    })
+    assert.equal(shown.length, 1)
+    assert.equal(moved(before, shown[0]), 0)
+    const fresh = nodes.filter(({ id }) => !before.has(id))
+    assert.equal(fresh.length, 10)
+    assert.ok(fresh.some(({ id }) => apart(shown[0].get(id), places().get(id)) > 0))
+  })
+
   test(`what the user sees stays when nodes are removed in ${dimensions}D`, async () => {
     const before = await settle(await load('before', dimensions, `remove${dimensions}`))
     const now = await settle(await load('before', dimensions, `remove${dimensions}`, thinned))
