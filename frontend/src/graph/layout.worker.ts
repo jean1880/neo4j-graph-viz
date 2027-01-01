@@ -159,21 +159,18 @@ async function startGpu(msg: StartMessage, n: number): Promise<boolean> {
       if (mine !== generation) return true
       const positions = await gpu.run(schedule.slice(i, i + batch))
       const last = i + batch >= schedule.length
-      if (mine !== generation) return true
+      if (!positions || mine !== generation) return true
       ctx.postMessage({ type: last ? 'end' : 'tick', positions }, [positions.buffer])
       if (last) {
-        // One line, on purpose: which path ran and what it cost is the first thing anyone asks
-        // when a layout looks wrong, and guessing from a screenshot is how the last two hours
-        // went.
+        const took = (performance.now() - t0).toFixed(0)
         console.info(
-          `[layout] gpu · ${n} nodes · ${schedule.length} ticks · ${(performance.now() - t0).toFixed(0)} ms`,
+          `[layout] gpu · ${n} nodes · ${schedule.length} ticks · ${took} ms · longest step ${gpu.longestStep.toFixed(1)} ms`,
         )
       }
     }
     return true
   } catch (err) {
-    // Mid-run failure with positions already posted is still better than no layout: fall back and
-    // let d3 finish from wherever the GPU got to.
+    if (mine !== generation) return true
     console.warn('[gpu] layout failed, falling back to CPU', err)
     return false
   }

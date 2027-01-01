@@ -1,17 +1,7 @@
 import shader from './forces.wgsl?raw'
-
-/**
- * The force settle on the GPU.
- *
- * The CPU worker took the settle off the main thread but not out of the wall clock — 423 ms per
- * tick at 60k, ~100 ticks. This runs the same forces as a compute kernel, where the O(n²)
- * repulsion is embarrassingly parallel and the tree that made it tractable on a CPU is simply not
- * needed (see the note in `forces.wgsl` on why brute force is *exact* here, not an approximation).
- *
- * Availability is not assumed anywhere. `create()` returns `null` on any browser without WebGPU,
- * on an adapter request that fails, and on a device that is lost — and the worker falls straight
- * back to d3. Nothing above this layer knows which one ran.
- */
+import treeShader from './tree.wgsl?raw'
+import { StepClock } from './clock'
+import { createTreePipelines, Tree, type TreePipelines } from './tree'
 
 /** Layout inputs, in the flat form the kernel wants. */
 export interface GpuLayoutInput {
@@ -31,11 +21,17 @@ export interface GpuLayoutInput {
 
 const WORKGROUP = 256
 const PARAMS_BYTES = 48
+const STEP_TARGET_MS = 4
+const MIN_TREE_NODES = 8192
+const FIRST_STEP_PAIRS = 1e9
+const MAX_STEP_NODES = 131_072
 
-/** d3's defaults, mirrored so the two paths converge the same way. */
 const VELOCITY_DECAY = 0.6
 const COLLIDE_STRENGTH = 0.5
 
+const EXACT_LIMIT = 15_000
+
+/** The force settle on the GPU, split into short steps so that other programs keep the card. */
 export class GpuLayout {
   private constructor(
     private readonly device: GPUDevice,
@@ -44,10 +40,17 @@ export class GpuLayout {
       integrate: GPUComputePipeline
       bindGroupLayout: GPUBindGroupLayout
     },
+    private readonly treePipelines: TreePipelines,
   ) {}
 
+  exactLimit = EXACT_LIMIT
+  longestStep = 0
   private n = 0
-  private groups = 0
+  private epoch = 0
+  private clock: StepClock | null = null
+  private stepNodes = MIN_TREE_NODES
+  private latest = new Float32Array(0)
+  private tree: Tree | null = null
   private bindGroup: GPUBindGroup | null = null
   private pos: GPUBuffer | null = null
   private vel: GPUBuffer | null = null
@@ -69,9 +72,12 @@ export class GpuLayout {
       if (!gpu) return null
       const adapter = await gpu.requestAdapter({ powerPreference: 'high-performance' })
       if (!adapter) return null
-      const device = await adapter.requestDevice()
+      const timed = adapter.features.has('timestamp-query')
+      const device = await adapter.requestDevice({
+        requiredFeatures: timed ? ['timestamp-query'] : [],
+      })
 
-      const module = device.createShaderModule({ code: shader })
+      const module = device.createShaderModule({ code: shader + treeShader })
       // Surfaced rather than swallowed: a shader that compiles with errors produces a silently
       // motionless layout, which is indistinguishable from a settle that simply finished.
       const info = await module.getCompilationInfo()
@@ -102,21 +108,18 @@ export class GpuLayout {
         ],
       })
       const layout = device.createPipelineLayout({ bindGroupLayouts: [bindGroupLayout] })
-      const pipelines = {
-        forces: device.createComputePipeline({ layout, compute: { module, entryPoint: 'forces' } }),
-        integrate: device.createComputePipeline({
-          layout,
-          compute: { module, entryPoint: 'integrate' },
-        }),
-        bindGroupLayout,
-      }
-
-      // Validation errors are asynchronous and, by default, land nowhere the app can see. A
-      // dropped dispatch looks exactly like a settle that converged instantly.
       device.onuncapturederror = (e) => {
         console.warn('[gpu] device error', (e as GPUUncapturedErrorEvent).error.message)
       }
-      const self = new GpuLayout(device, pipelines)
+      const pipelineOf = (entryPoint: string) =>
+        device.createComputePipelineAsync({ layout, compute: { module, entryPoint } })
+      const [forces, integrate, treePipelines] = await Promise.all([
+        pipelineOf('forces'),
+        pipelineOf('integrate'),
+        createTreePipelines(device, module),
+      ])
+      const pipelines = { forces, integrate, bindGroupLayout }
+      const self = new GpuLayout(device, pipelines, treePipelines)
       device.lost.then(() => {
         self.lost = true
       })
@@ -136,9 +139,11 @@ export class GpuLayout {
     const { device } = this
     const n = input.positions.length / 3
     this.n = n
-    this.groups = Math.ceil(n / WORKGROUP)
+    this.longestStep = 0
+    if (device.features.has('timestamp-query')) this.clock = new StepClock(device)
+    this.stepNodes = wholeGroups(FIRST_STEP_PAIRS / n, WORKGROUP)
+    this.latest = input.positions.slice()
 
-    // vec4 for alignment; w is unused.
     const packed = new Float32Array(n * 4)
     for (let i = 0; i < n; i++) {
       packed[i * 4] = input.positions[i * 3]
@@ -182,76 +187,129 @@ export class GpuLayout {
     })
 
     this.config = input
+    if (input.dimensions === 2 && n > this.exactLimit) {
+      this.stepNodes = MIN_TREE_NODES
+      this.tree = new Tree(this.treePipelines, n, {
+        pos: this.pos,
+        vel: this.vel,
+        radii,
+        offsets: off,
+        targets: tgt,
+        bias: bs,
+        params: this.params,
+      })
+    }
   }
 
   private config: GpuLayoutInput | null = null
 
-  /**
-   * Run `ticks` steps at the given alpha schedule and return the resulting positions.
-   *
-   * Batching matters: the readback is the only synchronization point, so running several ticks
-   * per readback converges in a fraction of the wall time while still handing the caller
-   * something to draw every frame.
-   */
-  async run(alphas: number[]): Promise<Float32Array> {
-    const { device, config } = this
-    if (!config || !this.bindGroup || !this.pos || !this.params || !this.staging) {
-      throw new Error('gpu layout: run before load')
+  /** Runs one tick per alpha and returns the positions, or null when another load replaced it. */
+  async run(alphas: number[]): Promise<Float32Array | null> {
+    if (!this.config) throw new Error('gpu layout: run before load')
+    const epoch = this.epoch
+    for (let i = 0; i < alphas.length; i++) {
+      if (this.tree?.stale) {
+        if (i > 0 && !(await this.readBack(epoch))) return null
+        this.tree.reorder(this.latest)
+      }
+      if (!(await this.tick(alphas[i], epoch))) return null
     }
+    return (await this.readBack(epoch)) ? this.latest.slice() : null
+  }
 
-    const params = new ArrayBuffer(PARAMS_BYTES)
-    const u32 = new Uint32Array(params)
-    const f32 = new Float32Array(params)
+  /** Runs one tick in short steps and reports whether the load is still current. */
+  private async tick(alpha: number, epoch: number): Promise<boolean> {
+    for (let start = 0; start < this.n; ) {
+      const count = Math.min(this.stepNodes, this.n - start)
+      const from = performance.now()
+      this.submitStep(alpha, start, count)
+      const onCard = this.clock ? await this.clock.read() : null
+      if (onCard === null) await this.device.queue.onSubmittedWorkDone()
+      if (epoch !== this.epoch) return false
+      if (this.lost) throw new Error('gpu layout: device lost')
+      const took = onCard ?? performance.now() - from
+      this.longestStep = Math.max(this.longestStep, took)
+      if (count === this.stepNodes || took > STEP_TARGET_MS) {
+        const scale = Math.min(1.5, Math.max(0.1, STEP_TARGET_MS / Math.max(took, 0.1)))
+        this.stepNodes = wholeGroups(count * scale, this.tree ? MIN_TREE_NODES : WORKGROUP)
+      }
+      start += count
+    }
+    return true
+  }
 
-    // **One submit per tick, deliberately.** `queue.writeBuffer` and `queue.submit` are ordered
-    // against each other, but writes are not interleaved with passes *inside* a single command
-    // buffer: encoding every tick into one encoder and writing the uniform between them would
-    // leave every tick reading whichever alpha was written last. The schedule would collapse to
-    // its final value and the layout would barely move. Per-tick submits cost a handful of
-    // microseconds each and are still fully asynchronous — the only stall is the readback below.
-    for (const alpha of alphas) {
-      u32[0] = this.n
-      u32[1] = config.dimensions
-      f32[4] = alpha
-      f32[5] = config.charge
-      f32[6] = config.linkDist
-      f32[7] = config.linkStrength
-      f32[8] = config.centre
-      f32[9] = config.distanceMax
-      f32[10] = VELOCITY_DECAY
-      f32[11] = COLLIDE_STRENGTH
-      device.queue.writeBuffer(this.params, 0, params.slice(0))
+  /** Submits the forces on (tree) or from (exact) one range of nodes, with the tree before the first and the move after the last. */
+  private submitStep(alpha: number, start: number, count: number): void {
+    const { device, config, params, bindGroup, tree, clock } = this
+    if (!config || !params || !bindGroup) throw new Error('gpu layout: run before load')
+    const words = new ArrayBuffer(PARAMS_BYTES)
+    new Uint32Array(words).set([this.n, config.dimensions, start, start + count])
+    new Float32Array(words).set(
+      [
+        alpha,
+        config.charge,
+        config.linkDist,
+        config.linkStrength,
+        config.centre,
+        config.distanceMax,
+        VELOCITY_DECAY,
+        COLLIDE_STRENGTH,
+      ],
+      4,
+    )
+    device.queue.writeBuffer(params, 0, words)
 
-      const encoder = device.createCommandEncoder()
-      const pass = encoder.beginComputePass()
-      pass.setBindGroup(0, this.bindGroup)
+    const encoder = device.createCommandEncoder()
+    const pass = encoder.beginComputePass({ timestampWrites: clock?.writes })
+    if (tree) {
+      if (start === 0) tree.encodeBuild(pass)
+      tree.encodeForces(pass, count)
+    } else {
+      pass.setBindGroup(0, bindGroup)
       pass.setPipeline(this.pipelines.forces)
-      pass.dispatchWorkgroups(this.groups)
+      pass.dispatchWorkgroups(Math.ceil(this.n / WORKGROUP))
+    }
+    if (start + count >= this.n) {
+      pass.setBindGroup(0, bindGroup)
       pass.setPipeline(this.pipelines.integrate)
-      pass.dispatchWorkgroups(this.groups)
-      pass.end()
-      device.queue.submit([encoder.finish()])
+      pass.dispatchWorkgroups(Math.ceil(this.n / WORKGROUP))
     }
+    pass.end()
+    clock?.encodeCopy(encoder)
+    device.queue.submit([encoder.finish()])
+  }
 
+  /** Copies the positions from the GPU into `latest` and reports whether the load is still current. */
+  private async readBack(epoch: number): Promise<boolean> {
+    const { device, pos, staging, n, latest } = this
+    if (!pos || !staging) return false
     const copy = device.createCommandEncoder()
-    copy.copyBufferToBuffer(this.pos, 0, this.staging, 0, this.n * 16)
+    copy.copyBufferToBuffer(pos, 0, staging, 0, n * 16)
     device.queue.submit([copy.finish()])
-
-    await this.staging.mapAsync(GPUMapMode.READ)
-    const packed = new Float32Array(this.staging.getMappedRange().slice(0))
-    this.staging.unmap()
-
-    const out = new Float32Array(this.n * 3)
-    for (let i = 0; i < this.n; i++) {
-      out[i * 3] = packed[i * 4]
-      out[i * 3 + 1] = packed[i * 4 + 1]
-      out[i * 3 + 2] = packed[i * 4 + 2]
+    try {
+      await staging.mapAsync(GPUMapMode.READ)
+    } catch (err) {
+      if (epoch !== this.epoch) return false
+      throw err
     }
-    return out
+    if (epoch !== this.epoch) return false
+    const packed = new Float32Array(staging.getMappedRange())
+    for (let i = 0; i < n; i++) {
+      latest[i * 3] = packed[i * 4]
+      latest[i * 3 + 1] = packed[i * 4 + 1]
+      latest[i * 3 + 2] = packed[i * 4 + 2]
+    }
+    staging.unmap()
+    return true
   }
 
   /** Free every buffer for the loaded graph. The device and pipelines survive. */
   release(): void {
+    this.epoch++
+    this.tree?.destroy()
+    this.tree = null
+    this.clock?.destroy()
+    this.clock = null
     for (const b of this.owned) b.destroy()
     this.owned = []
     this.bindGroup = null
@@ -278,6 +336,12 @@ export class GpuLayout {
     this.owned.push(buffer)
     return buffer
   }
+}
+
+/** Rounds a node count to whole workgroups, within the given minimum and the largest step. */
+function wholeGroups(nodes: number, least: number): number {
+  const rounded = Math.round(nodes / WORKGROUP) * WORKGROUP
+  return Math.min(MAX_STEP_NODES, Math.max(least, rounded))
 }
 
 /**

@@ -3,10 +3,8 @@
 // Mirrors d3-force's semantics deliberately, force by force, so a graph laid out here and a graph
 // laid out on the CPU fallback are the same graph. Where it differs, it differs knowingly:
 //
-//  - **Repulsion is brute force, not Barnes–Hut.** d3 caps repulsion at `distanceMax`, so every
-//    pair beyond that contributes exactly nothing — which makes the O(n²) loop *exact* rather than
-//    an approximation, and removes the tree build entirely. The GPU would rather do 3.6 billion
-//    trivially parallel rejections than build a pointer structure.
+//  - **Repulsion here compares every pair.** That is exact, and cheapest for small graphs. Larger
+//    2D graphs use `treeForces` in `tree.wgsl`, which treats distant groups as single bodies.
 //  - **Collision is a velocity impulse**, where d3 resolves it positionally over iterations. The
 //    symmetric impulse converges to the same separation without the order dependence that makes
 //    d3's version sensitive to node ordering.
@@ -18,8 +16,8 @@
 struct Params {
   n: u32,
   dims: u32,
-  _pad0: u32,
-  _pad1: u32,
+  start: u32,
+  end: u32,
   alpha: f32,
   charge: f32,
   linkDist: f32,
@@ -47,6 +45,7 @@ const TILE: u32 = 256u;
 var<workgroup> tilePos: array<vec4<f32>, 256>;
 var<workgroup> tileRad: array<f32, 256>;
 
+// Adds the forces from the nodes between P.start and P.end to every node, and the links after the last range.
 @compute @workgroup_size(256)
 fn forces(
   @builtin(global_invocation_id) gid: vec3<u32>,
@@ -65,9 +64,9 @@ fn forces(
   var acc = vec3<f32>(0.0, 0.0, 0.0);
 
   let maxSq = P.distanceMax * P.distanceMax;
-  let tiles = (n + TILE - 1u) / TILE;
+  let tiles = (P.end + TILE - 1u) / TILE;
 
-  for (var t: u32 = 0u; t < tiles; t = t + 1u) {
+  for (var t: u32 = P.start / TILE; t < tiles; t = t + 1u) {
     let j = t * TILE + lid.x;
     if (j < n) {
       tilePos[lid.x] = pos[j];
@@ -118,6 +117,10 @@ fn forces(
   }
 
   if (i >= n) {
+    return;
+  }
+  if (P.end < n) {
+    vel[i] = vec4<f32>(vel[i].xyz + acc, 0.0);
     return;
   }
 
