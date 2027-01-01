@@ -67,11 +67,13 @@ pub struct GraphData {
     adj_offsets: Vec<u32>,
     #[serde(skip)]
     adj_neighbours: Vec<u32>,
+    #[serde(skip)]
+    link_ends: Vec<(u32, u32)>,
 }
 
 impl GraphData {
-    /// Build the payload and its id index together, so the two can never drift apart.
-    pub fn new(nodes: Vec<GraphNode>, links: Vec<GraphLink>) -> Self {
+    /// Builds the payload and its indices, dropping any link whose end is not in `nodes`.
+    pub fn new(nodes: Vec<GraphNode>, mut links: Vec<GraphLink>) -> Self {
         let index: HashMap<String, usize> = nodes
             .iter()
             .enumerate()
@@ -81,12 +83,21 @@ impl GraphData {
         // CSR build: count degrees, prefix-sum into offsets, then fill.
         let n = nodes.len();
         let mut degree = vec![0u32; n];
-        let ends: Vec<(usize, usize)> = links
-            .iter()
-            .filter_map(|l| Some((*index.get(&l.source)?, *index.get(&l.target)?)))
-            .filter(|(s, t)| s != t)
-            .collect();
-        for &(s, t) in &ends {
+        let mut link_ends: Vec<(u32, u32)> = Vec::with_capacity(links.len());
+        links.retain(|l| match (index.get(&l.source), index.get(&l.target)) {
+            (Some(&s), Some(&t)) => {
+                link_ends.push((s as u32, t as u32));
+                true
+            }
+            _ => false,
+        });
+        let between = || {
+            link_ends
+                .iter()
+                .map(|&(s, t)| (s as usize, t as usize))
+                .filter(|(s, t)| s != t)
+        };
+        for (s, t) in between() {
             degree[s] += 1;
             degree[t] += 1;
         }
@@ -99,7 +110,7 @@ impl GraphData {
         adj_offsets.push(running);
         let mut cursor = adj_offsets.clone();
         let mut adj_neighbours = vec![0u32; running as usize];
-        for &(s, t) in &ends {
+        for (s, t) in between() {
             adj_neighbours[cursor[s] as usize] = t as u32;
             cursor[s] += 1;
             adj_neighbours[cursor[t] as usize] = s as u32;
@@ -112,6 +123,7 @@ impl GraphData {
             index,
             adj_offsets,
             adj_neighbours,
+            link_ends,
         }
     }
 
@@ -127,17 +139,9 @@ impl GraphData {
         &self.adj_neighbours[lo..hi]
     }
 
-    /// Edge index pairs, for laying out a subgraph.
-    pub fn edge_pairs(&self) -> Vec<(u32, u32)> {
-        self.links
-            .iter()
-            .filter_map(|l| {
-                Some((
-                    *self.index.get(&l.source)? as u32,
-                    *self.index.get(&l.target)? as u32,
-                ))
-            })
-            .collect()
+    /// Node indices of each link's two ends, in link order.
+    pub fn edge_pairs(&self) -> &[(u32, u32)] {
+        &self.link_ends
     }
 
     /// Run the force layout and stamp the resulting coordinates onto every node.
@@ -145,23 +149,13 @@ impl GraphData {
     /// Separate from [`GraphData::new`] because it is the expensive step — seconds, not
     /// milliseconds, at 25k nodes — and callers need to control when they pay for it.
     pub fn apply_layout(&mut self, opts: &LayoutOptions, dimensions: u8) {
-        let edges: Vec<(u32, u32)> = self
-            .links
-            .iter()
-            .filter_map(|l| {
-                Some((
-                    *self.index.get(&l.source)? as u32,
-                    *self.index.get(&l.target)? as u32,
-                ))
-            })
-            .collect();
-
+        let edges = &self.link_ends;
         let started = std::time::Instant::now();
         let n = self.nodes.len();
         let positions: Vec<[f32; 3]> = if dimensions == 3 {
-            layout::compute_3d(n, &edges, opts)
+            layout::compute_3d(n, edges, opts)
         } else {
-            layout::compute(n, &edges, opts)
+            layout::compute(n, edges, opts)
                 .into_iter()
                 .map(|[x, y]| [x, y, 0.0])
                 .collect()

@@ -46,12 +46,12 @@ help:
 
 # --- develop --------------------------------------------------------------------------------
 
-## gate: cargo fmt/clippy/test + frontend typecheck — what CI runs
+## gate: cargo fmt/clippy/test + frontend typecheck and tests — what CI runs
 gate:
 	cargo fmt --check
 	cargo clippy --all-targets -- -D warnings
 	cargo test
-	cd frontend && npm ci && npm run typecheck
+	cd frontend && npm ci && npm run typecheck && npm test
 
 ## lint: shellcheck the shell entry points
 lint:
