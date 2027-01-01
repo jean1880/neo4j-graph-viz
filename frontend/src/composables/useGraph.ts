@@ -1,5 +1,6 @@
 import { computed, markRaw, ref, shallowRef, watch } from 'vue'
 import { apiFetch } from '../api'
+import { decodeGraph, readGraph } from '../graph/binary'
 import { searchVisible } from './useSearch'
 import { dimensions } from './useViewMode'
 import type {
@@ -8,7 +9,6 @@ import type {
   GraphNode,
   LoadPerf,
   Neighbour,
-  RawGraphNode,
 } from '../types'
 
 // Singleton shared state — every component that calls useGraph() sees the same graph,
@@ -200,19 +200,16 @@ export function useGraph() {
     loading.value = true
     error.value = null
     try {
-      // Transfer, parse, and stamp are timed separately because they have different fixes:
-      // transfer is a payload-size problem, parse is what a binary format removes, and stamp is
-      // ours. Reading the body as text first is what makes the parse measurable at all.
       const t0 = performance.now()
       // The backend lays out per dimensionality — a 3D layout is a genuinely different
       // computation, not a projection — so the mode is part of the request.
-      const params: Record<string, string> = { dims: String(dimensions.value) }
+      const params: Record<string, string> = { dims: String(dimensions.value), format: 'binary' }
       if (opts.refresh) params.refresh = '1'
       const res = await apiFetch('api/graph', params)
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      const text = await res.text()
+      const body = await readGraph(res)
       const t1 = performance.now()
-      const parsed = JSON.parse(text) as { nodes: RawGraphNode[]; links: GraphLink[] }
+      const parsed = decodeGraph(body)
       const t2 = performance.now()
 
       // Stamp the per-frame-constant derived fields once, here, instead of recomputing them for
@@ -244,9 +241,7 @@ export function useGraph() {
         parseMs: t2 - t1,
         stampMs: t3 - t2,
         totalMs: t3 - t0,
-        // Content-Length is absent under chunked/compressed responses; the text length is a
-        // good enough stand-in for an ASCII-dominated payload.
-        bytes: Number(res.headers.get('content-length')) || text.length,
+        bytes: body.byteLength,
         nodes: nodes.length,
         links: parsed.links.length,
       }

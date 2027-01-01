@@ -1,4 +1,4 @@
-// Mirrors the Rust `GraphData` served by GET /api/graph. Nothing here is mutated at runtime:
+// Mirrors the Rust `GraphData` served by GET /api/graph (see graph/binary.ts). Nothing here is mutated at runtime:
 // coordinates arrive already laid out by the backend, and links keep their string endpoints
 // (the old force simulation used to rewrite both in place, ~60x/s — it no longer exists).
 //
@@ -16,7 +16,7 @@ export interface RawGraphNode {
   /** Layout coordinates, computed by the backend. */
   x: number
   y: number
-  /** Depth. Absent from the payload — the backend lays out in 2D — and filled in by the client
+  /** Depth. Zero when the backend laid the graph out in 2D; filled in by the client
    *  simulation when the view is in 3D. Zero in 2D. */
   z?: number
 }

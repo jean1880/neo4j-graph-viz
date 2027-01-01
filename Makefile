@@ -46,12 +46,12 @@ help:
 
 # --- develop --------------------------------------------------------------------------------
 
-## gate: cargo fmt/clippy/test + frontend typecheck — what CI runs
+## gate: cargo fmt/clippy/test + frontend typecheck and tests — what CI runs
 gate:
 	cargo fmt --check
 	cargo clippy --all-targets -- -D warnings
 	cargo test
-	cd frontend && npm ci && npm run typecheck
+	cd frontend && npm ci && npm run typecheck && npm test
 
 ## lint: shellcheck the shell entry points
 lint:
@@ -76,7 +76,7 @@ bench:
 	cargo build --release
 	@echo "Serving a $(BENCH_NODES)-node synthetic graph API on http://127.0.0.1:$(BENCH_PORT)/"
 	GRAPH_FIXTURE_NODES=$(BENCH_NODES) GRAPH_FIXTURE_EDGES=$(BENCH_EDGES) \
-	GRAPH_COMPRESSION=0 BIND=127.0.0.1 PORT=$(BENCH_PORT) \
+	GRAPH_COMPRESSION=0 NEO4J_VIZ_AUTH_MODE=off BIND=127.0.0.1 PORT=$(BENCH_PORT) \
 	./target/release/neo4j-graph-viz
 
 # --- container ------------------------------------------------------------------------------

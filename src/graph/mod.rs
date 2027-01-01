@@ -8,6 +8,7 @@
 //! pure row-to-display-value transforms, [`model`] the payload types and their indices,
 //! [`fixture`] the synthetic benchmark graph, and this file the Bolt query itself.
 
+mod binary;
 mod fixture;
 mod model;
 mod options;
@@ -19,6 +20,7 @@ use anyhow::{Context, Result};
 use neo4rs::{query, Graph};
 use serde_json::Value;
 
+pub use binary::{encode, FORMAT_VERSION};
 pub use fixture::fixture;
 pub use model::{GraphData, GraphLink, GraphNode};
 pub use options::FetchOptions;

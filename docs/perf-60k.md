@@ -18,7 +18,7 @@ changed shape between runs.
 | 5 | Edge LOD / subsampling by zoom | 180k alpha-blended lines is a fill-rate problem | planned |
 | 6 | Settle in a Web Worker | O(n log n) × ~100 ticks blocks the main thread for seconds | **done** |
 | 2b | WebGPU compute settle | the worker fixed responsiveness, not wall time | **done** |
-| 7 | Binary transport | `performance-plan.md` Phase 3, still open | planned |
+| 7 | Binary transport | the JSON reply is 19.5 MB, and cannot be read at all past about 1.6M nodes | **done** |
 
 ## Baseline — 60k fixture, and why the ranking above was wrong
 
@@ -164,3 +164,27 @@ Two wrong diagnoses came first, both worth recording because each *looked* confi
 
 The console warning was there the whole time and named the cause exactly. Both wrong turns came
 from reasoning about the symptom before reading what the library was already saying.
+
+## Done: the graph travels in binary
+
+`GET /api/graph?format=binary` (`src/graph/binary.rs`, read by `frontend/src/graph/binary.ts`). The
+page asks for it; the JSON form stays the default for every other caller.
+
+60 000 nodes, loopback, no compression, headless Chromium on the RTX 4080, settle switched off, six
+alternating pairs with the load between 20 and 26 on 16 cores. Times are medians.
+
+| | JSON | Binary |
+|---|---|---|
+| Reply | 19 499 810 B | **5 400 368 B** |
+| Reply, gzip | 2 091 993 B | **1 405 842 B** |
+| Reply, brotli | 2 377 133 B | **1 278 775 B** |
+| Request to first picture | 476 ms | **401 ms** (faster in all six pairs) |
+| JavaScript heap after load | 31.1 MB | **25.7 MB** |
+
+The final screenshots were byte-identical. At 1 000 000 nodes the reply is 92 MB against 335 MB. At
+1 700 000 the JSON text exceeds the longest string the browser can hold and fails to load; the 158 MB
+binary reply decodes (checked in Node, not drawn in a browser).
+
+Two traps here as well. Headless Chromium picked the integrated GPU, or software WebGPU, without
+saying so: check the renderer name. And a web server left over from an earlier run answered for both
+pages, so the first comparison measured binary against itself: check the byte count of each run.

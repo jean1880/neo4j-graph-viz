@@ -6,13 +6,13 @@ use std::sync::Arc;
 
 use axum::{
     extract::{Extension, Path, Query},
-    http::StatusCode,
-    response::IntoResponse,
+    http::{header::CONTENT_TYPE, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
 
 use crate::embed;
-use crate::graph::GraphData;
+use crate::graph::{self, GraphData};
 use crate::layout::{self, LayoutOptions};
 use crate::search;
 use crate::state::{cached_graph, AppState};
@@ -27,12 +27,31 @@ fn dimensions_param(params: &HashMap<String, String>) -> u8 {
     }
 }
 
-/// `GET /api/graph[?refresh=1][&dims=3]` — the whole graph as `{nodes, links}`, cache-first.
-/// Node properties are **not** included; fetch them per node from `/api/node/{id}`.
+/// Encodes the graph off the async workers and answers it as bytes.
+async fn binary_reply(data: Arc<GraphData>, dims: u8) -> Response {
+    match tokio::task::spawn_blocking(move || graph::encode(&data, dims)).await {
+        Ok(Ok(bytes)) => ([(CONTENT_TYPE, "application/octet-stream")], bytes).into_response(),
+        Ok(Err(e)) => {
+            tracing::error!(error = ?e, "graph encoding failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "graph encoding failed").into_response()
+        }
+        Err(e) => {
+            tracing::error!(error = ?e, "graph encoding task panicked");
+            (StatusCode::INTERNAL_SERVER_ERROR, "graph encoding failed").into_response()
+        }
+    }
+}
+
+/// `GET /api/graph[?format=binary][&refresh=1][&dims=3]`: the whole graph without node properties.
 pub async fn handler_graph(
     Extension(state): Extension<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
-) -> impl IntoResponse {
+) -> Response {
+    let binary = match params.get("format").map(String::as_str) {
+        None | Some("json") => false,
+        Some("binary") => true,
+        Some(_) => return (StatusCode::BAD_REQUEST, "unknown graph format").into_response(),
+    };
     let force = matches!(
         params.get("refresh").map(String::as_str),
         Some("1" | "true")
@@ -40,6 +59,7 @@ pub async fn handler_graph(
     let dims = dimensions_param(&params);
 
     match cached_graph(&state, force, dims).await {
+        Some(data) if binary => binary_reply(data, dims).await,
         Some(data) => Json(data).into_response(),
         None => (StatusCode::BAD_GATEWAY, "graph fetch failed").into_response(),
     }
@@ -133,8 +153,8 @@ fn relayout_result(
     }
     let edges: Vec<(u32, u32)> = data
         .edge_pairs()
-        .into_iter()
-        .filter_map(|(s, t)| Some((*local.get(&s)?, *local.get(&t)?)))
+        .iter()
+        .filter_map(|(s, t)| Some((*local.get(s)?, *local.get(t)?)))
         .collect();
 
     let pos = layout::compute(res.visible.len(), &edges, layout_opts);

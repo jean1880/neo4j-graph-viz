@@ -15,7 +15,7 @@ relationship at once.
 
 A **Rust/axum backend** reads the graph over Bolt, lays it out, and serves it as
 `GET /api/graph`; a **Vue 3 component library** renders it on the GPU with
-[deck.gl](https://deck.gl). The browser only ever receives that JSON — never a Bolt endpoint,
+[deck.gl](https://deck.gl). The browser only ever receives that graph — never a Bolt endpoint,
 never a credential.
 
 There is no standalone web view. The UI ships only inside the Nuvek Hub, at `/apps/graph`,
@@ -50,7 +50,7 @@ cp .env.example .env    # fill in NEO4J_HOST and NEO4J_PASSWORD
 cargo run --release     # serves the API on BIND:PORT; see .env.example for auth settings
 ```
 
-Requires Rust (stable) and `git` on `PATH`; Node 22+ for the frontend typecheck.
+Requires Rust (stable) and `git` on `PATH`; Node 22+ for the frontend typecheck and tests.
 
 ## Controls
 
@@ -138,7 +138,7 @@ works at the site root or under any prefix that the proxy strips.
 `make help` lists everything. The common flow:
 
 ```bash
-make gate               # fmt + clippy -D warnings + test + frontend typecheck (what CI runs)
+make gate               # fmt + clippy -D warnings + test + frontend typecheck and tests (what CI runs)
 make verify             # build the image, run it, smoke-test it, tear down
 make verify-published   # same, but against the image CI actually published
 make smoke URL=https://graph.example.com   # smoke-test any deployed instance

@@ -39,12 +39,12 @@ a deliberate move *away* from the obvious design:
 | --- | --- |
 | `src/main.rs` | Service wiring: config from env, Neo4j connect, router, in-memory cache, bind |
 | `src/lib.rs` | `build_router`: auth-gated `/api/*`, health routes, JSON 404 fallback |
-| `src/graph/` | Bolt fetch, the `{nodes, links}` transform, CSR adjacency, shaping, and the benchmark fixture |
+| `src/graph/` | Bolt fetch, the `{nodes, links}` transform, the binary reply, CSR adjacency, shaping, and the benchmark fixture |
 | `src/layout/` | Force layout: Fruchterman–Reingold, rayon-parallel, deterministic. `quadtree` for 2D, `octree` for 3D |
 | `src/search/` | Fuzzy + field-weighted scoring, then score-decay expansion over the graph |
 | `src/embed.rs` | Optional semantic tier (`SEARCH_EMBED_URL`); inert unless configured |
 | `frontend/src/composables/` | Singleton stores: `useGraph` (data/selection/hover), `useSearch`, `useViewMode` |
-| `frontend/src/graph/` | Render modules: `buffers`, `camera`, `labels`, `layers`, `simulation`, `state` |
+| `frontend/src/graph/` | Render modules: `binary` (reads the reply), `buffers`, `camera`, `labels`, `layers`, `simulation`, `state` |
 | `frontend/src/components/` | `GraphCanvas` (deck.gl host), `HudPanel`, `TypeLegend`, `NodeDetail` |
 | `frontend/src/index.ts` | Library entry (`GraphViewer`, `configureGraphApi`) consumed by the Hub |
 | `Dockerfile` | Rust build → slim runtime serving the API only |
@@ -86,7 +86,7 @@ heading) and `VITE_DEFAULT_VIEW_MODE` (`2`/`3`).
 ```bash
 cp .env.example .env         # then fill in NEO4J_HOST / NEO4J_PASSWORD
 cargo run --release          # API on BIND:PORT (default per .env / main.rs)
-make gate                    # fmt + clippy -D warnings + cargo test + frontend typecheck
+make gate                    # fmt + clippy -D warnings + cargo test + frontend typecheck and tests
 make verify                  # build image, run it, smoke-test it, tear down
 make verify-published        # same, against the image CI actually published
 make smoke URL=https://…     # smoke-test a deployed instance
@@ -115,7 +115,7 @@ Run the image with the environment injected by your orchestrator. The container 
 
 ## Constraints an agent must not break
 
-- **Secrets stay server-side.** The browser receives only `/api/graph` JSON — never a Bolt
+- **Secrets stay server-side.** The browser receives only the graph API's replies — never a Bolt
   endpoint or a credential. Anything that would send connection details to the client is wrong,
   including "helpful" error messages: `main.rs` deliberately reports config failures to the log,
   not the response body.
@@ -137,6 +137,10 @@ Run the image with the environment injected by your orchestrator. The container 
   network where the graph contents are not public, and use `GRAPH_SKIP_PROPS` for sensitive
   properties. If you add auth, it belongs in front of the router in `main.rs`, and this line
   needs updating.
+- **The binary graph format has two halves.** `src/graph/binary.rs` writes it and
+  `frontend/src/graph/binary.ts` reads it. Any change to the layout raises `FORMAT_VERSION` in both
+  and regenerates `frontend/tests/data` with `UPDATE_SAMPLES=1 cargo test --test binary`. The server
+  must be deployed before a page that needs it: an older server answers JSON, which the page refuses.
 - **Queries stay `LIMIT`-bounded.** `fetch()` returns the whole graph; an unbounded `MATCH (n)`
   will exhaust server memory and hand the browser a payload no force simulation can lay out.
 - **Nothing schema-specific gets hardcoded.** New labels auto-assign a hashed hue
