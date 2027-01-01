@@ -337,16 +337,18 @@ async function loadWhenLost() {
   return { failure: await failureOf(() => gpu.load(withoutLinks(100))) }
 }
 
-/** Returns which sizes the layout gives to the tree when left to itself. */
+/** Returns which sizes the layout gives to the tree when left to itself, and how large their first step is. */
 async function choose() {
   const gpu = await createLayout()
   const trees = {}
+  const steps = {}
   for (const nodes of [15_000, 15_001]) {
     gpu.load(withoutLinks(nodes))
     trees[nodes] = gpu.tree !== null
+    steps[nodes] = gpu.stepNodes
   }
   gpu.destroy()
-  return { trees }
+  return { trees, steps }
 }
 
 /** Runs one tick with pretended step times and returns the size of the next step. */

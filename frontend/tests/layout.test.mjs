@@ -222,6 +222,9 @@ const CASES = {
   'the tree takes over above 15,000 nodes': [
     'choose', {}, ({ trees }) => assert.deepEqual(trees, { 15000: false, 15001: true }),
   ],
+  'the first step stays short on a slow card': [
+    'choose', {}, ({ steps }) => assert.deepEqual(steps, { 15000: 4096, 15001: 8192 }),
+  ],
   'a slow last slice does not shrink the steps': [
     'resize', { nodes: 5000, stepNodes: 4096, times: [4, 40] }, (found) => {
       assert.equal(found.left, 0)
