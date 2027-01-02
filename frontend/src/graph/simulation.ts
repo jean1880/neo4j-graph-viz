@@ -51,7 +51,8 @@ export interface SimulationHandle {
   readonly running: boolean
 }
 
-type WorkerMessage = { type: 'tick' | 'end'; positions: Float32Array }
+/** Positions from the worker, with the number of the run they belong to. */
+type WorkerMessage = { type: 'tick' | 'end'; run: number; positions: Float32Array }
 
 /** Resolve a link end to a node id — links may carry either the id or the node itself. */
 type LinkEnd = (end: string | GraphNode) => string
@@ -65,11 +66,12 @@ export function createSimulation(
   /** The node array the in-flight run belongs to. A late message from a superseded run would
    *  otherwise write positions into whatever graph is loaded now. */
   let active: GraphNode[] | null = null
+  let current = 0
 
   worker.onmessage = (e: MessageEvent<WorkerMessage>) => {
-    const { type, positions } = e.data
+    const { type, run, positions } = e.data
     const nodes = active
-    if (!nodes) return
+    if (!nodes || run !== current) return
     const n = Math.min(nodes.length, positions.length / 3)
     for (let i = 0; i < n; i++) {
       nodes[i].x = positions[i * 3]
@@ -130,6 +132,7 @@ export function createSimulation(
 
     active = nodes
     running = true
+    current++
 
     // Copied field by field, **not** passed through. `settings` arrives as a Vue reactive Proxy,
     // and `postMessage` cannot structure-clone a Proxy: it throws `DataCloneError`, the message
@@ -159,6 +162,7 @@ export function createSimulation(
         dist,
         settings: plain,
         immediate,
+        run: current,
       },
       // `links2` may be a view onto `pairs`; transfer the backing buffer once.
       [positions.buffer, radii.buffer, pairs.buffer],

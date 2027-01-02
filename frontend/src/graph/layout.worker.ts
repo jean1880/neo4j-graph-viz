@@ -47,6 +47,7 @@ interface StartMessage {
   settings: LayoutSettings
   /** Run every tick at once and post a single result — the reduced-motion path. */
   immediate: boolean
+  run: number
 }
 
 type InMessage = StartMessage | { type: 'stop' }
@@ -75,8 +76,12 @@ const ctx = self as unknown as DedicatedWorkerGlobalScope
 let sim: Simulation<WorkerNode> | null = null
 let nodes: WorkerNode[] = []
 let dims: 2 | 3 = 2
+let run = 0
 
+/** Ends whichever run is under way and frees what it held on the GPU. */
 function stop() {
+  generation++
+  gpu?.release()
   sim?.stop()
   sim = null
   nodes = []
@@ -90,7 +95,7 @@ function post(type: 'tick' | 'end') {
     out[i * 3 + 1] = nodes[i].y
     out[i * 3 + 2] = dims === 3 ? nodes[i].z : 0
   }
-  ctx.postMessage({ type, positions: out }, [out.buffer])
+  ctx.postMessage({ type, run, positions: out }, [out.buffer])
 }
 
 /**
@@ -109,32 +114,20 @@ function alphaSchedule(): number[] {
   return out
 }
 
-/**
- * The GPU path.
- *
- * Runs the same schedule in batches, posting positions after each batch so the layout animates
- * rather than appearing at the end. A batch is several ticks because the readback — not the
- * compute — is the synchronization point.
- *
- * Returns `false` when WebGPU is unavailable or the device fails mid-run, and the caller falls
- * through to d3. A device can be lost at any time (driver reset, tab backgrounded on some
- * platforms), so this is a runtime condition, not just a capability check.
- */
 const GPU_BATCH = 4
 let gpu: GpuLayout | null = null
-let gpuChecked = false
+let created: Promise<GpuLayout | null> | null = null
 let generation = 0
 
-async function startGpu(msg: StartMessage, n: number): Promise<boolean> {
-  if (!gpuChecked) {
-    gpuChecked = true
-    gpu = await GpuLayout.create()
-  }
-  if (!gpu || !gpu.available) return false
+/** Settles the graph on the GPU in batches of ticks, and returns null or the alpha from which the CPU has to go on. */
+async function startGpu(msg: StartMessage, n: number): Promise<number | null> {
+  const mine = generation
+  gpu = await (created ??= GpuLayout.create())
+  if (mine !== generation) return null
+  if (!gpu?.available) return ALPHA
 
   const tuning = TUNING[msg.dimensions]
   const { dist, settings } = msg
-  const mine = ++generation
 
   try {
     gpu.load({
@@ -154,33 +147,36 @@ async function startGpu(msg: StartMessage, n: number): Promise<boolean> {
     const batch = msg.immediate ? schedule.length : GPU_BATCH
     const t0 = performance.now()
     for (let i = 0; i < schedule.length; i += batch) {
-      // A newer start (or a stop) supersedes this run; abandon it rather than posting positions
-      // for a graph that is no longer on screen.
-      if (mine !== generation) return true
       const positions = await gpu.run(schedule.slice(i, i + batch))
       const last = i + batch >= schedule.length
-      if (mine !== generation) return true
-      ctx.postMessage({ type: last ? 'end' : 'tick', positions }, [positions.buffer])
+      if (!positions || mine !== generation) return null
+      ctx.postMessage({ type: last ? 'end' : 'tick', run, positions }, [positions.buffer])
       if (last) {
-        // One line, on purpose: which path ran and what it cost is the first thing anyone asks
-        // when a layout looks wrong, and guessing from a screenshot is how the last two hours
-        // went.
+        const took = (performance.now() - t0).toFixed(0)
         console.info(
-          `[layout] gpu · ${n} nodes · ${schedule.length} ticks · ${(performance.now() - t0).toFixed(0)} ms`,
+          `[layout] gpu · ${n} nodes · ${schedule.length} ticks · ${took} ms · longest step ${gpu.longestStep.toFixed(1)} ms`,
         )
       }
     }
-    return true
+    return null
   } catch (err) {
-    // Mid-run failure with positions already posted is still better than no layout: fall back and
-    // let d3 finish from wherever the GPU got to.
+    if (mine !== generation) return null
     console.warn('[gpu] layout failed, falling back to CPU', err)
-    return false
+    const { positions, alpha } = gpu.lastGood
+    if (positions.length > 0) msg.positions.set(positions)
+    return alpha ?? ALPHA
+  } finally {
+    if (mine === generation) gpu.release()
   }
 }
 
+/** Returns a coordinate d3 can use, or NaN, for which d3 picks a place itself. */
+function usable(coordinate: number): number {
+  return Number.isFinite(coordinate) ? coordinate : NaN
+}
+
 /** The d3 path — the fallback, and still the only path without WebGPU. */
-function startCpu(msg: StartMessage) {
+function startCpu(msg: StartMessage, alpha: number) {
   const n = msg.positions.length / 3
   dims = msg.dimensions
   const { dist, settings } = msg
@@ -188,11 +184,11 @@ function startCpu(msg: StartMessage) {
 
   nodes = new Array(n)
   for (let i = 0; i < n; i++) {
-    const z = msg.positions[i * 3 + 2]
+    const z = usable(msg.positions[i * 3 + 2])
     nodes[i] = {
       index: i,
-      x: msg.positions[i * 3],
-      y: msg.positions[i * 3 + 1],
+      x: usable(msg.positions[i * 3]),
+      y: usable(msg.positions[i * 3 + 1]),
       // Entering 3D from a flat layout gives the z-axis nothing to work with — every node sits
       // on the same plane, so the forces have no asymmetry to amplify and the graph stays a
       // pancake. A small seed of depth is what lets it inflate.
@@ -242,13 +238,13 @@ function startCpu(msg: StartMessage) {
         ? forceZ<WorkerNode>(0).strength(settings.centreForce)
         : null,
     )
-    .alpha(ALPHA)
+    .alpha(alpha)
     .alphaDecay(ALPHA_DECAY)
     .alphaMin(ALPHA_MIN)
 
   if (msg.immediate) {
     sim.stop()
-    sim.tick(Math.ceil(Math.log(ALPHA_MIN / ALPHA) / Math.log(1 - ALPHA_DECAY)))
+    sim.tick(Math.ceil(Math.log(ALPHA_MIN / alpha) / Math.log(1 - ALPHA_DECAY)))
     post('end')
     stop()
     return
@@ -266,22 +262,20 @@ function startCpu(msg: StartMessage) {
 
 function start(msg: StartMessage) {
   stop()
+  run = msg.run
   const n = msg.positions.length / 3
   if (n < 2) {
-    ctx.postMessage({ type: 'end', positions: msg.positions }, [msg.positions.buffer])
+    ctx.postMessage({ type: 'end', run, positions: msg.positions }, [msg.positions.buffer])
     return
   }
   // The GPU attempt owns the buffers it is given, so the CPU fallback re-reads them from the
   // message — which is why `startGpu` must not transfer anything it might hand back.
-  void startGpu(msg, n).then((handled) => {
-    if (!handled) startCpu(msg)
+  void startGpu(msg, n).then((alpha) => {
+    if (alpha !== null) startCpu(msg, alpha)
   })
 }
 
 ctx.onmessage = (e: MessageEvent<InMessage>) => {
   if (e.data.type === 'start') start(e.data)
-  else {
-    generation++
-    stop()
-  }
+  else stop()
 }

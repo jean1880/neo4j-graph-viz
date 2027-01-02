@@ -19,6 +19,7 @@ changed shape between runs.
 | 6 | Settle in a Web Worker | O(n log n) × ~100 ticks blocks the main thread for seconds | **done** |
 | 2b | WebGPU compute settle | the worker fixed responsiveness, not wall time | **done** |
 | 7 | Binary transport | the JSON reply is 19.5 MB, and cannot be read at all past about 1.6M nodes | **done** |
+| 8 | Settle without comparing every pair | 16 s at 250k, and about 4 minutes at 1M by extrapolation | **done** |
 
 ## Baseline — 60k fixture, and why the ranking above was wrong
 
@@ -87,10 +88,8 @@ output says which did, and what it cost:
 [layout] gpu · 60000 nodes · 89 ticks · 1218 ms
 ```
 
-**Repulsion is brute force O(n²), and that is not a compromise.** d3 caps repulsion at
-`distanceMax`, so every pair beyond it contributes exactly zero — the full loop computes the same
-answer the Barnes–Hut tree approximates, and the GPU would rather do 3.6 billion trivially
-parallel rejections than build a pointer structure. Collision becomes a symmetric velocity impulse
+**Repulsion compared every pair.** That is exact, and it is still what small graphs use; see
+the last two sections for larger ones. Collision becomes a symmetric velocity impulse
 instead of d3's iterative positional pass, which also removes its dependence on node ordering.
 
 | Full settle, 60k | Wall time | UI during |
@@ -188,3 +187,104 @@ binary reply decodes (checked in Node, not drawn in a browser).
 Two traps here as well. Headless Chromium picked the integrated GPU, or software WebGPU, without
 saying so: check the renderer name. And a web server left over from an earlier run answered for both
 pages, so the first comparison measured binary against itself: check the byte count of each run.
+
+## Done: the 2D settle no longer compares every pair
+
+`frontend/src/graph/gpu/tree.wgsl` and `tree.ts`. The worker sorts the nodes along a Hilbert curve.
+Each run of eight nodes is a cell, each four cells make a larger one, and the card refreshes the cells
+every tick. A node takes a distant cell as one body (a cell reaching less than half its distance, or a
+fifth near the repulsion cut-off). Because the cells hold equal numbers of nodes, a graph with most of
+its nodes in a few places costs no more than a spread-out one.
+
+Forces at 60 000 nodes against all pairs, as a share of the root mean square force
+(`frontend/tests/layout.test.mjs`, which allows 3% and 6%):
+
+| | RMS error | 99th percentile |
+|---|---|---|
+| Spread out | 0.9% | 2.1% |
+| Nine nodes in ten in six places | 0.9% | 2.4% |
+
+Full settle, 89 ticks, headless Chromium, RTX 4080. Medians of three or more runs with the load
+between 4 and 36 on 16 cores. Wall times vary with the load, by a third or more at the larger sizes.
+
+Card time comes from GPU timestamps, but it is not steady either: runs of one size fall into a fast
+and a slow group, as much as twice apart (250 000 spread nodes: 0.23 to 0.55 s). The slow runs take
+more steps. The version before the last fixes does the same, and the cause was not found. To compare
+two versions, take several runs of each in turns.
+
+| Nodes | Every pair | Tree | Card time, tree | Longest step on the card |
+|---|---|---|---|---|
+| 60 000 | 1.5 s | **0.7 s** | 0.05 s | 1.0 to 1.3 ms |
+| 250 000 | 17 s (one run) | **3.2 s** | 0.31 s | 6.5 to 11 ms |
+| 1 000 000 | not run | **15 s** | 2.5 s | 9.5 to 27 ms |
+| 250 000, in six places | not run | **2.9 s** | 0.18 s | 2.5 to 3.5 ms |
+| 1 000 000, in six places | not run | **12 s** | 0.64 s | 5.1 to 6.9 ms |
+
+From 60 000 to 1 000 000 nodes the time grows about 22 times; the square would be 278 times. Most of it is
+now the sort and the copies on the CPU, in the worker: the page kept drawing with no gap over 27 ms
+while a million nodes settled. That page drew no graph. The viewer itself still writes every position
+back into its node objects after each update, which is slow at a million nodes. The server layout for
+the 1 000 000 row used 60 iterations instead of 300.
+
+**Where it switches: 15 000 nodes.** With the load between 25 and 30, medians of five:
+
+| Nodes | Every pair | Tree | Card time, every pair | Card time, tree |
+|---|---|---|---|---|
+| 10 000 | 261 ms | 381 ms | 89 ms | 30 ms |
+| 15 000 | 271 ms | 411 ms | 137 ms | 35 ms |
+| 20 000 | 383 ms | 434 ms | 204 ms | 36 ms |
+| 30 000 | 487 ms | 560 ms | 303 ms | 40 ms |
+
+On this card the clock favours every pair up to somewhere between 30 000 and 60 000 nodes. The switch
+is lower because the cost of every pair is card time, which a slower card multiplies, and the tree
+needs far less of it.
+
+**The work is split into steps** so that other programs get the card in between. Each step is timed on
+the card where the browser allows it, by the clock otherwise, and the next is sized to take about 4 ms.
+
+Tree steps keep at least 8 192 nodes while those take up to 16 ms, one frame at 60 Hz. An integrated Intel
+GPU needs 4 to 6 ms for them, 14 ms at worst, and would only lose time with shorter ones. Above 16 ms the
+steps shrink, to 256 nodes if need be, and the tree is built in a step of its own. A graph's first step is
+always the tree alone and its second covers 2 048 nodes, so that a slow card shows itself early.
+
+The CPU goes on from the last positions after ten steps of 256 nodes in a row over 16 ms, about nine times
+slower than d3 in the worker, or after two builds in a row over 100 ms. Only times from the card count
+here: by the clock, a busy computer looks like a slow card.
+
+**Positions can come back useless**, which means not a number or further out than all nodes in a row could
+push each other. All links pull at once here, where d3 applies them one after the other, so a very dense
+graph can swing further out with every tick. The card then starts again from the last good positions with
+the summed link strength of each node limited to 1. If that fails too, the CPU goes on from there. Other
+graphs never meet the limit.
+
+Two traps. Sizing the steps by the clock shrank them whenever the computer was busy, and a million
+nodes went from 15 seconds to more than 90. And an old sort is worse than none: when a dense graph bursts apart
+in its first ticks, sorting every fourth tick took 14 s at 60 000 nodes. Sorting as soon as the order
+has decayed, with steps of at least 8 192 nodes so that the card stays full, takes 0.8 s.
+
+## Done: the same tree in 3D
+
+The same cells, over a Hilbert curve through the volume. Forces at 60 000 nodes against all pairs: 2.3%
+RMS error spread out and 1.9% packed into six places, with 99th percentiles of 5.1% and 4.5%.
+
+Same measurement as in 2D. The load was between 25 and 30 up to 20 000 nodes, between 5 and 12 for
+60 000 and for every pair at 250 000, and between 13 and 36 for the other rows.
+
+| Nodes | Every pair | Tree | Card time, every pair | Card time, tree | Longest step on the card |
+|---|---|---|---|---|---|
+| 10 000 | 263 ms | 374 ms | 89 ms | 133 ms | 2.0 ms |
+| 15 000 | 261 ms | 388 ms | 138 ms | 144 ms | 2.4 ms |
+| 20 000 | 372 ms | 502 ms | 204 ms | 151 ms | 2.5 ms |
+| 60 000 | 1.5 s | **0.9 s** | 1.12 s | 0.24 s | 3.8 ms |
+| 250 000 | 17 s (one run) | **4.0 s** | 14.5 s | 1.0 s | 6.8 ms |
+| 1 000 000 | not run | **17 s** | not run | 3.8 s | 7.4 to 8.1 ms |
+| 250 000, in six places | not run | **4.4 s** | not run | 0.99 s | 6.5 to 9.1 ms |
+| 1 000 000, in six places | not run | **15 s** | not run | 2.1 s | 7 to 10 ms |
+
+Both methods cost the card the same at 15 000 nodes, so the switch stays there in 3D too.
+
+Three things differ from 2D. A cell may reach further for its distance (0.7, and 0.3 near the cut-off),
+because a strict limit opens far more cells in a volume: the 2D limits cost the card eight times as
+much at 60 000 nodes. A cell pushes slightly less than one body at its centre would, by an amount that
+depends on its spread; in a plane that correction is exactly zero. And the nodes are sorted again
+sooner, because an ageing order costs more.
