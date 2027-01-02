@@ -17,6 +17,7 @@ export interface DrawState {
    *  set is *removed* from the canvas, not dimmed. */
   surviving: ReadonlySet<string> | null
   focusId: string | null
+  selectedId: string | null
   focusNodeIds: ReadonlySet<string>
   /** Lowercased search term, for the match highlight. */
   term: string

@@ -86,6 +86,11 @@ export function fitView(
   }
 }
 
+/** Returns the zoom at which everything within the bounds fits the canvas. */
+export function overviewZoom(bounds: Bounds | null, width: number, height: number): number {
+  return bounds ? fitView(INITIAL_VIEW, bounds, width, height).zoom : INITIAL_VIEW.zoom
+}
+
 /** How much extra room a graph's depth needs, in zoom levels. Zero in 2D, where z is flat. */
 function depthAllowance(bounds: Bounds, spanX: number, spanY: number): number {
   const spanZ = bounds.maxZ - bounds.minZ

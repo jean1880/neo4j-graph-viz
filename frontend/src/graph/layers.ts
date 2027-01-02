@@ -26,7 +26,7 @@ export interface Ring {
  * These must NOT vary with state. deck.gl tracks "what is currently hovered" *per layer id*, so
  * an id that changes when the highlight changes destroys that tracking: the old layer is gone
  * before it can report the pointer leaving, and the hover sticks forever. Re-uploading is
- * signalled by `data` object identity instead, which changes on every build below.
+ * signalled by `data` object identity instead, which changes with every revision of the buffers.
  */
 /**
  * The two node layers are different deck.gl layer *types*, so they must not share an id: given
@@ -47,6 +47,7 @@ export interface LayerParams {
    *  which is what tells deck.gl to re-read the (mutated) typed arrays. */
   revision: number
   ring: Ring[]
+  linkCount: number
   /** 3 renders spheres through a mesh layer; 2 renders flat discs. */
   dimensions: 2 | 3
   /** Edge stroke width in pixels, from the display sliders. */
@@ -55,6 +56,65 @@ export interface LayerParams {
   nodeSize: number
   onHover: (info: PickingInfo) => void
   onClick: (info: PickingInfo) => void
+}
+
+/** Typed arrays for one layer, by accessor name. */
+interface BinaryData {
+  length: number
+  attributes: Record<string, { value: Float32Array | Uint8Array; size: number }>
+}
+
+/** The binary data of every layer for one revision of the buffers. */
+interface LayerData {
+  revision: number
+  links: BinaryData
+  pinned: BinaryData
+  discs: BinaryData
+  spheres: BinaryData
+}
+
+const cache = new WeakMap<Buffers, LayerData>()
+
+/** Wraps link buffers as data for a line layer. */
+function linkData(
+  length: number,
+  source: Float32Array,
+  target: Float32Array,
+  colour: Uint8Array,
+): BinaryData {
+  return {
+    length,
+    attributes: {
+      getSourcePosition: { value: source, size: 3 },
+      getTargetPosition: { value: target, size: 3 },
+      getColor: { value: colour, size: 4 },
+    },
+  }
+}
+
+/** Returns the same data objects until the buffers are rewritten, so that camera moves upload nothing. */
+function layerData(buf: Buffers, revision: number, linkCount: number): LayerData {
+  let data = cache.get(buf)
+  if (data?.revision !== revision) {
+    const getPosition = { value: buf.positions, size: 3 }
+    const colour = { value: buf.colour, size: 4 }
+    const radius = { value: buf.radius, size: 1 }
+    const getScale = { value: buf.scale, size: 3 }
+    const { count, source, target, colour: pinnedColour } = buf.pinned
+    data = {
+      revision,
+      links: linkData(linkCount, buf.linkSource, buf.linkTarget, buf.linkColour),
+      pinned: linkData(count, source, target, pinnedColour),
+      discs: {
+        length: buf.n,
+        attributes: { getPosition, getRadius: radius, getFillColor: colour },
+      },
+      spheres: { length: buf.n, attributes: { getPosition, getScale, getColor: colour } },
+    }
+    cache.set(buf, data)
+  }
+  if (data.links.length !== linkCount) data.links = { ...data.links, length: linkCount }
+  return data
 }
 
 /**
@@ -66,19 +126,11 @@ export interface LayerParams {
  */
 export function buildLayers(p: LayerParams): Layer[] {
   const { buf } = p
-  // Referenced so each build produces distinct `data` wrappers; see the note on ids above.
-  void p.revision
+  const data = layerData(buf, p.revision, p.linkCount)
   return [
     new LineLayer({
       id: 'links',
-      data: {
-        length: buf.m,
-        attributes: {
-          getSourcePosition: { value: buf.linkSource, size: 3 },
-          getTargetPosition: { value: buf.linkTarget, size: 3 },
-          getColor: { value: buf.linkColour, size: 4 },
-        },
-      },
+      data: data.links,
       widthUnits: 'pixels',
       // Width is the other half of legibility: a thicker stroke reads at a lower opacity than a
       // hairline does, which is what lets the density scaling stay conservative. The 3D default
@@ -87,17 +139,18 @@ export function buildLayers(p: LayerParams): Layer[] {
       getWidth: p.linkThickness,
       pickable: false,
     }),
+    data.pinned.length > 0 &&
+      new LineLayer({
+        id: 'pinned-links',
+        data: data.pinned,
+        widthUnits: 'pixels',
+        getWidth: p.linkThickness,
+        pickable: false,
+      }),
     p.dimensions === 3
       ? new SimpleMeshLayer({
           id: NODES_LAYER_ID_3D,
-          data: {
-            length: buf.n,
-            attributes: {
-              getPosition: { value: buf.positions, size: 3 },
-              getScale: { value: buf.scale, size: 3 },
-              getColor: { value: buf.colour, size: 4 },
-            },
-          },
+          data: data.spheres,
           mesh: SPHERE,
           // The magnitude lives here, in a plain prop, precisely because a binary `getScale`
           // deck.gl declines to consume fails silently — see the note on `Buffers.scale`.
@@ -110,14 +163,7 @@ export function buildLayers(p: LayerParams): Layer[] {
         })
       : new ScatterplotLayer({
           id: NODES_LAYER_ID_2D,
-          data: {
-            length: buf.n,
-            attributes: {
-              getPosition: { value: buf.positions, size: 3 },
-              getRadius: { value: buf.radius, size: 1 },
-              getFillColor: { value: buf.colour, size: 4 },
-            },
-          },
+          data: data.discs,
           radiusUnits: 'common',
           // A big layout viewed whole makes world-unit radii sub-pixel; without a floor the
           // nodes vanish and only the edges render.
@@ -147,5 +193,5 @@ export function buildLayers(p: LayerParams): Layer[] {
       getLineWidth: 2,
       pickable: false,
     }),
-  ] as Layer[]
+  ].filter(Boolean) as Layer[]
 }
