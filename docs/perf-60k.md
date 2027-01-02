@@ -310,45 +310,35 @@ trap: the settle expands the layout several times over and amplifies any differe
 
 Placing 1% at 60 000 nodes takes the server 0.6 s instead of 4 s.
 
-**The card settles the new nodes too.** They come first in its numbering, and the forces, the movement and
-the copy back cover only them, so no pass can write a known position. Above 15 000 nodes the known ones get
-a tree of their own, built once. Time in the page until the last position, headless Chromium, RTX 4080, load
-near 3, medians of three (at 1 000 000 before, one run):
+**The page settles new nodes on the CPU**, in the worker, with or without a graphics card. Only a graph
+without known nodes goes to the card, as does a whole new layout. Time until the last position, for the
+worker alone on the desktop's CPU, medians of three (at 1 000 000 one run):
 
-| Added | d3, before | Card, now | Card time | A whole settle |
-|---|---|---|---|---|
-| 1% at 60 000, 2D | 0.33 s | **0.29 s** | 0.03 s | 0.69 s |
-| 20% at 60 000, 2D | 6.3 s | **0.34 s** | 0.04 s | 0.69 s |
-| 1% at 60 000, 3D | 0.37 s | **0.29 s** | 0.08 s | 0.89 s |
-| 20% at 60 000, 3D | 7.3 s | **0.35 s** | 0.11 s | 0.89 s |
-| 1% at 1 000 000, 2D | 12.1 s | **0.78 s** | 0.06 s | 15 s |
-| 1% at 1 000 000, 3D | 13.0 s | **0.79 s** | 0.16 s | 16 s |
-
-On the laptop's integrated Intel GPU, 20% at 60 000 nodes went from 6.7 s to 0.8 s in 2D and from 7.8 s to
-1.1 to 1.5 s in 3D. 1% varies there from 0.4 to 0.8 s with d3 and takes about 0.6 s on the card. The known
-nodes are on screen, with the new ones near their neighbours, after 10 ms at 60 000 nodes and 90 ms at
-1 000 000. New links end up as long as they did with d3.
-
-Forces on the new nodes against all pairs at 60 000 nodes, packed into six places: 1.1% RMS error and 2.1% at
-the 99th percentile in 2D, 2.1% and 6.4% in 3D.
-
-**Up to 300 new nodes stay with d3** (`FEW_FREE` in `layout.worker.ts`), because the card has a fixed cost in
-sorting and copies. Medians of five, d3 / card:
-
-| New nodes | 300 | 600 |
+| Added | 2D | 3D |
 |---|---|---|
-| RTX 4080, 10 000 nodes, 2D | 288 / 306 ms | 490 / 266 ms |
-| RTX 4080, 10 000 nodes, 3D | 163 / 262 ms | 349 / 270 ms |
-| RTX 4080, 60 000 nodes, 2D | 214 / 346 ms | 459 / 387 ms |
-| RTX 4080, 60 000 nodes, 3D | 247 / 367 ms | 553 / 385 ms |
-| Intel, 60 000 nodes, 2D | 206 / 390 ms | 398 / 395 ms |
-| Intel, 60 000 nodes, 3D | 240 / 398 ms | 446 / 395 ms |
+| 1% at 60 000 | 0.33 s | 0.37 s |
+| 20% at 60 000 | 6.3 s | 7.3 s |
+| 1% at 1 000 000 | 12 s | 13 s |
 
-100 new nodes take d3 48 to 90 ms and the card 264 to 398 ms on the RTX 4080.
+In those runs the server's places came from a whole layout of all nodes. It takes several times as long when
+the server itself has placed the new nodes among kept ones, as it does in use. The whole viewer, on the
+four-thread laptop with its integrated Intel GPU, 2D, one run each, after a restart of the server with more
+nodes:
 
-A graph without known nodes runs the same passes as before: its shaders are compiled without the parts for
-fixed nodes. The results are the same to the bit on both GPUs, and the card time at 60 000 nodes is the same
-(53 ms in 2D and 221 ms in 3D on the RTX 4080).
+| Added | Known nodes in place | Settled | Frames, median / 95th percentile | Longest gap |
+|---|---|---|---|---|
+| 1% at 60 000 | 20 ms | 2.4 s | 17 / 23 ms | 80 ms |
+| 20% at 60 000 | 32 ms | 25 s | 17 / 17 ms | 63 ms |
+| 20% at 60 000, without WebGPU | 37 ms | 29 s | 17 / 19 ms | 61 ms |
+| 1% at 1 000 000 | 0.2 s | 87 s | 17 / 17 ms | 1.5 s |
+
+**What the user sees meanwhile:** the known nodes where they were and the new ones near their neighbours, at
+once. Then only the new ones shift, in small steps, and the page can be used. With reduced motion there are
+no steps between the first picture and the last.
+
+The steps come at least 50 ms apart, and 10 ms more apart for every 1 000 nodes, because the page writes every
+position back into its node objects and draws everything again: about 0.9 s at 1 000 000 nodes. Sending each
+tick blocked the page there for 86 of 108 s. Now it is 10 of 87 s, a stall of about a second in every ten.
 
 **Reading the remembered places** of 1 000 000 nodes takes 92 to 215 ms, and of 60 000 nodes 6 to 13 ms. The
 page waits a second for them at most. Places that took longer are never overwritten.

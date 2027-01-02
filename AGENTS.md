@@ -45,7 +45,7 @@ a deliberate move *away* from the obvious design:
 | `src/embed.rs` | Optional semantic tier (`SEARCH_EMBED_URL`); inert unless configured |
 | `frontend/src/composables/` | Singleton stores: `useGraph` (data/selection/hover), `useSearch`, `useViewMode` |
 | `frontend/src/graph/` | Render modules: `binary` (reads the reply), `buffers`, `camera`, `labels`, `layers`, `simulation`, `state`, `steady` (remembers where nodes settled), `around` (finds room for new nodes among them) |
-| `frontend/src/graph/gpu/` | The WebGPU settle: `forces.wgsl` compares every pair (small graphs), `tree.wgsl` groups distant nodes (larger graphs, 2D and 3D); with known nodes, only the new ones move |
+| `frontend/src/graph/gpu/` | The WebGPU settle: `forces.wgsl` compares every pair (small graphs), `tree.wgsl` groups distant nodes (larger graphs, 2D and 3D) |
 | `frontend/src/components/` | `GraphCanvas` (deck.gl host), `HudPanel`, `TypeLegend`, `NodeDetail` |
 | `frontend/src/index.ts` | Library entry (`GraphViewer`, `configureGraphApi`) consumed by the Hub |
 | `Dockerfile` | Rust build → slim runtime serving the API only |
@@ -143,7 +143,8 @@ Run the image with the environment injected by your orchestrator. The container 
   or the link length per node grew by more than about a fifth. Pinning on the server alone is not enough:
   the browser's settle is chaotic, and 1% more nodes moved others by up to a quarter of the graph's size.
   So the page remembers where each node settled (`frontend/src/graph/steady.ts`, in memory and IndexedDB,
-  valid only while the server still has the node in the same place) and settles only the new ones.
+  valid only while the server still has the node in the same place) and settles only the new ones, in the
+  worker on the CPU. Only a graph without known nodes goes to the GPU; the choice is made before that starts.
   Numbers are in `docs/perf-60k.md`.
 - **Graph builds run one at a time**, also when the caller leaves. `GET /api/graph?layout=new` lays
   everything out again with another seed, for every user. Requests that arrive meanwhile share the result;
