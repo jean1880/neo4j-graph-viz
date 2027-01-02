@@ -147,7 +147,9 @@ Run the image with the environment injected by your orchestrator. The container 
   worker on the CPU. When more than 25% of the table on screen is new to the page, all of it goes to the GPU;
   the choice is made before that starts. A settle takes hidden types along, so hiding and showing them only
   changes what is drawn. Every restart of the settle (a refresh, another table, a mode switch) keeps known nodes
-  pinned; only the force sliders and a whole new layout may move them.
+  pinned; only the force sliders and a whole new layout may move them. `GraphCanvas` puts known nodes in place
+  before the first picture of a graph and leaves the camera alone on a refresh or a return to a mode; it fits only
+  a graph that is new to the page, a chosen table and a new layout.
   Numbers are in `docs/perf-60k.md`.
 - **Graph builds run one at a time**, also when the caller leaves. `GET /api/graph?layout=new` lays
   everything out again with another seed, for every user. Requests that arrive meanwhile share the result;

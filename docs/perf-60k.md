@@ -332,8 +332,27 @@ nodes:
 | 20% at 60 000, without WebGPU | 37 ms | 29 s | 17 / 19 ms | 61 ms |
 | 1% at 1 000 000 | 0.2 s | 87 s | 17 / 17 ms | 1.5 s |
 
-**What the user sees meanwhile:** the known nodes where they were and the new ones near their neighbours, at
-once. Then only the new ones shift, in small steps, and the page can be used. With reduced motion there are
+The gaps in that table were measured from the arrival of the graph on, so they leave out the longest one, in
+which the page reads the reply and builds the picture. From the click on, 1% added at 60 000 nodes, on the same
+laptop at 1920×1080, each number one run:
+
+| Longest gap between frames | Server's places shown first, fitted view | Known nodes in place at once, zoomed in | The same, fitted view |
+|---|---|---|---|
+| Refresh, 2D | 1.01, 1.12 s | **0.43, 0.48 s** | 0.76 s |
+| Refresh, 3D | 0.60, 0.63 s | **0.38, 0.40 s** | 0.31 s |
+
+In the run of 0.76 s everything took about twice as long, the settle in the worker too.
+
+The second in 2D was not the page's own work. The camera had been fitted to the server's small layout and then
+stood inside the much larger remembered one, where the card draws huge nodes on top of each other. What is left
+is one task of the page: putting the nodes in place, building the buffers and styling them. It is about 50 to
+100 ms longer than before, because the nodes are now in place before the picture and not after it. Reading the
+reply is a task of its own, 0.09 to 0.16 s.
+
+**What the user sees meanwhile:** the old picture until the new one is ready, then the known nodes where they
+were and the new ones near their neighbours, at once. The camera stays where it was, also when the settle ends.
+A mode that was visited before comes back with its own camera, and the picture of the mode that is left stays
+until then. Only a graph the page does not know, a table choice and a new layout are fitted. Then only the new ones shift, in small steps, and the page can be used. With reduced motion there are
 no steps between the first picture and the last.
 
 The steps come at least 50 ms apart, or 10 ms for every 1 000 nodes where that is more, because the page writes
