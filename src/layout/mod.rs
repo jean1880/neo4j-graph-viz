@@ -5,7 +5,7 @@
 //! time. Here it runs once per cache fill, natively, across every core — and the client renders
 //! an already-settled graph.
 //!
-//! The algorithm is Fruchterman–Reingold with a Barnes–Hut quadtree for the repulsive term,
+//! The algorithm is Fruchterman–Reingold with a Barnes–Hut tree for the repulsive term,
 //! which is what takes it from O(n²) to O(n log n) — the difference between tractable and not at
 //! this size.
 //!
@@ -14,6 +14,8 @@
 //! That constrains the parallelism: every tick is a *gather* (each node computes its own force
 //! by reading shared state) rather than a *scatter* (nodes accumulating into each other), so no
 //! result depends on thread scheduling or float-accumulation order.
+
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -121,16 +123,14 @@ impl Csr {
     }
 }
 
-mod octree;
-mod quadtree;
 mod steady;
 mod store;
+mod tree;
 
 pub use steady::{arrange, Arranged, Kept, Spot};
 pub use store::{rest_after, Layouts};
 
-use octree::OctTree;
-use quadtree::QuadTree;
+use tree::Tree;
 
 pub const SEED_STEP: u64 = 2;
 
@@ -143,168 +143,91 @@ fn spacing(n: usize, scale: f32, dimensions: u8) -> f32 {
     }
 }
 
-/// Lay the graph out and return one `[x, y]` per node, in node-index order.
-///
-/// `edges` are index pairs into the node array; out-of-range pairs and self-loops are ignored
-/// rather than treated as an error, so a truncated fetch still lays out.
+/// Lays the graph out in a plane, one position per node; links to nodes that do not exist are ignored.
 pub fn compute(n: usize, edges: &[(u32, u32)], opts: &LayoutOptions) -> Vec<[f32; 2]> {
-    if n == 0 {
-        return Vec::new();
-    }
-    if n == 1 {
-        return vec![[0.0, 0.0]];
-    }
-
-    let csr = Csr::build(n, edges);
-
-    // Ideal edge length. The area is nominal — only the ratio matters, since the client
-    // zoom-to-fits whatever comes back.
     let k = spacing(n, opts.scale, 2);
-    let k2 = k * k;
+    settle(n, edges, opts, k, k * (n as f32).sqrt() * 0.5)
+}
 
-    // Seeded starting positions on a disc. A deterministic start is what makes the whole layout
-    // reproducible; the radius keeps early repulsion from exploding.
+/// Lays the graph out in a volume, one position per node; links to nodes that do not exist are ignored.
+pub fn compute_3d(n: usize, edges: &[(u32, u32)], opts: &LayoutOptions) -> Vec<[f32; 3]> {
+    let k = spacing(n, opts.scale, 3);
+    settle(n, edges, opts, k, k * (n as f32).cbrt() * 0.5)
+}
+
+/// Moves the nodes from seeded places within `radius` until the forces on them have cooled down.
+fn settle<const D: usize>(
+    n: usize,
+    edges: &[(u32, u32)],
+    opts: &LayoutOptions,
+    k: f32,
+    radius: f32,
+) -> Vec<[f32; D]> {
+    if n < 2 {
+        return vec![[0.0; D]; n];
+    }
+    let csr = Csr::build(n, edges);
     let mut rng = Rng(opts.seed | 1);
-    let radius = k * (n as f32).sqrt() * 0.5;
-    let mut pos: Vec<[f32; 2]> = (0..n)
-        .map(|_| [rng.signed_unit() * radius, rng.signed_unit() * radius])
+    let mut pos: Vec<[f32; D]> = (0..n)
+        .map(|_| std::array::from_fn(|_| rng.signed_unit() * radius))
+        .collect();
+    let next: Vec<[AtomicU32; D]> = (0..n)
+        .map(|_| std::array::from_fn(|_| AtomicU32::new(0)))
         .collect();
 
+    let mut tree = Tree::new();
     let mut temp = radius * 0.1;
     let cooling = temp / (opts.iterations.max(1) as f32);
-
     for _ in 0..opts.iterations {
-        let tree = QuadTree::build(&pos);
-
-        // Each node computes its own displacement by *reading* shared state. Nothing is written
-        // across nodes, so the result does not depend on how rayon schedules the work.
-        let next: Vec<[f32; 2]> = (0..n)
-            .into_par_iter()
-            .map_init(
-                || Vec::with_capacity(64),
-                |stack, i| {
-                    let [x, y] = pos[i];
-                    let [mut dx, mut dy] = tree.repulsion(x, y, k2, opts.theta, stack);
-
-                    // Attraction along incident edges: d²/k toward each neighbour.
-                    for &j in csr.of(i) {
-                        let [nx, ny] = pos[j as usize];
-                        let ex = x - nx;
-                        let ey = y - ny;
-                        let d2 = ex * ex + ey * ey;
-                        if d2 > 1e-9 {
-                            let d = d2.sqrt();
-                            let f = d2 / k;
-                            dx -= ex / d * f;
-                            dy -= ey / d * f;
-                        }
-                    }
-
-                    // Gravity toward the origin keeps disconnected components from escaping.
-                    dx -= x * opts.gravity * k;
-                    dy -= y * opts.gravity * k;
-
-                    // Cap the step at the current temperature — this is what makes the system
-                    // settle rather than oscillate.
-                    let disp = (dx * dx + dy * dy).sqrt();
-                    if disp > 1e-9 {
-                        let limited = disp.min(temp) / disp;
-                        [x + dx * limited, y + dy * limited]
-                    } else {
-                        [x, y]
-                    }
-                },
-            )
-            .collect();
-
-        pos = next;
+        tree.grow(&pos);
+        tree.order().par_iter().for_each(|&i| {
+            let moved = step(i as usize, &pos, &tree, &csr, opts, k, temp);
+            for (place, c) in next[i as usize].iter().zip(moved) {
+                place.store(c.to_bits(), Relaxed);
+            }
+        });
+        pos.par_iter_mut().zip(&next).for_each(|(at, moved)| {
+            *at = std::array::from_fn(|axis| f32::from_bits(moved[axis].load(Relaxed)));
+        });
         temp = (temp - cooling).max(0.0);
     }
-
     pos
 }
 
-/// Lay the graph out in **three** dimensions, returning one `[x, y, z]` per node.
-///
-/// Structurally identical to [`compute`] — same Fruchterman–Reingold forces, same cooling, same
-/// gather-shaped parallelism so the result stays deterministic — with an octree in place of the
-/// quadtree. Kept as a sibling rather than folded into one generic routine: the inner loops are
-/// the hot path, and a dimension-generic version costs more in indirection than it saves in
-/// duplication.
-pub fn compute_3d(n: usize, edges: &[(u32, u32)], opts: &LayoutOptions) -> Vec<[f32; 3]> {
-    if n == 0 {
-        return Vec::new();
+/// Returns where the forces on one node take it, at most `temp` away.
+fn step<const D: usize>(
+    i: usize,
+    pos: &[[f32; D]],
+    tree: &Tree<D>,
+    csr: &Csr,
+    opts: &LayoutOptions,
+    k: f32,
+    temp: f32,
+) -> [f32; D] {
+    let at = pos[i];
+    let mut force = tree.repulsion(at, k * k, opts.theta);
+    for &j in csr.of(i) {
+        let other = pos[j as usize];
+        let apart: [f32; D] = std::array::from_fn(|axis| at[axis] - other[axis]);
+        let dist2 = apart.iter().fold(0.0, |sum, c| sum + c * c);
+        if dist2 > 1e-9 {
+            let dist = dist2.sqrt();
+            let pull = dist2 / k;
+            for axis in 0..D {
+                force[axis] -= apart[axis] / dist * pull;
+            }
+        }
     }
-    if n == 1 {
-        return vec![[0.0, 0.0, 0.0]];
+    for axis in 0..D {
+        force[axis] -= at[axis] * opts.gravity * k;
     }
-
-    let csr = Csr::build(n, edges);
-
-    // Volume rather than area: spreading the same node count through three dimensions needs a
-    // cube-root relationship for the ideal edge length, or the graph comes out far too dense.
-    let k = spacing(n, opts.scale, 3);
-    let k2 = k * k;
-
-    let mut rng = Rng(opts.seed | 1);
-    let radius = k * (n as f32).cbrt() * 0.5;
-    let mut pos: Vec<[f32; 3]> = (0..n)
-        .map(|_| {
-            [
-                rng.signed_unit() * radius,
-                rng.signed_unit() * radius,
-                rng.signed_unit() * radius,
-            ]
-        })
-        .collect();
-
-    let mut temp = radius * 0.1;
-    let cooling = temp / (opts.iterations.max(1) as f32);
-
-    for _ in 0..opts.iterations {
-        let tree = OctTree::build(&pos);
-
-        let next: Vec<[f32; 3]> = (0..n)
-            .into_par_iter()
-            .map_init(
-                || Vec::with_capacity(64),
-                |stack, i| {
-                    let [x, y, z] = pos[i];
-                    let mut d = tree.repulsion(x, y, z, k2, opts.theta, stack);
-
-                    for &j in csr.of(i) {
-                        let [nx, ny, nz] = pos[j as usize];
-                        let e = [x - nx, y - ny, z - nz];
-                        let d2 = e[0] * e[0] + e[1] * e[1] + e[2] * e[2];
-                        if d2 > 1e-9 {
-                            let dist = d2.sqrt();
-                            let f = d2 / k;
-                            for a in 0..3 {
-                                d[a] -= e[a] / dist * f;
-                            }
-                        }
-                    }
-
-                    d[0] -= x * opts.gravity * k;
-                    d[1] -= y * opts.gravity * k;
-                    d[2] -= z * opts.gravity * k;
-
-                    let disp = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-                    if disp > 1e-9 {
-                        let limited = disp.min(temp) / disp;
-                        [x + d[0] * limited, y + d[1] * limited, z + d[2] * limited]
-                    } else {
-                        [x, y, z]
-                    }
-                },
-            )
-            .collect();
-
-        pos = next;
-        temp = (temp - cooling).max(0.0);
+    let size = force.iter().fold(0.0, |sum, c| sum + c * c).sqrt();
+    if size > 1e-9 {
+        let share = size.min(temp) / size;
+        std::array::from_fn(|axis| at[axis] + force[axis] * share)
+    } else {
+        at
     }
-
-    pos
 }
 
 #[cfg(test)]
@@ -420,12 +343,29 @@ mod tests {
         assert!(pos.iter().all(|p| p.iter().all(|v| v.is_finite())));
     }
 
-    /// Coincident points are the classic quadtree infinite-subdivision bug.
+    /// Lays a large graph out with this many threads and hashes the result in 2D and 3D.
+    fn fingerprints(threads: usize) -> [u32; 2] {
+        let edges: Vec<(u32, u32)> = (1..70_000).map(|i| (i, i / 3)).collect();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            [
+                fingerprint(&compute(70_000, &edges, &opts(8))),
+                fingerprint(&compute_3d(70_000, &edges, &opts(4))),
+            ]
+        })
+    }
+
     #[test]
-    fn layout_survives_coincident_starting_points() {
-        let tree = QuadTree::build(&[[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]);
-        let mut stack = Vec::new();
-        let f = tree.repulsion(0.0, 0.0, 1.0, 0.9, &mut stack);
-        assert!(f[0].is_finite() && f[1].is_finite());
+    fn the_number_of_threads_changes_nothing() {
+        for threads in [1, 4, 16, 16] {
+            assert_eq!(
+                fingerprints(threads),
+                [2_422_793_204, 326_954_618],
+                "{threads} threads"
+            );
+        }
     }
 }
