@@ -267,8 +267,6 @@ fn spawn_refresh(state: &Arc<AppState>, dimensions: u8) {
         if !replaced {
             match build_graph(&state, dimensions, false, layouts).await {
                 Ok(_) => tracing::info!(dimensions, "background graph refresh complete"),
-                // The stale snapshot stays in the cache and keeps being served; the next expiry
-                // will try again.
                 Err(e) => {
                     tracing::error!(error = ?e, dimensions, "background graph refresh failed");
                 }
