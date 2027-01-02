@@ -1,5 +1,6 @@
 import type { GraphData, GraphNode } from '../types'
 import { searchVisible } from '../composables/useSearch'
+import { placeNew } from './around'
 import { DEFAULT_SETTINGS, type LayoutSettings } from './settings'
 import { forcesOf, planSettle, shelve } from './steady'
 
@@ -55,6 +56,49 @@ interface Run {
 /** Resolve a link end to a node id — links may carry either the id or the node itself. */
 type LinkEnd = (end: string | GraphNode) => string
 
+const pairsByGraph = new WeakMap<GraphData, Int32Array<ArrayBuffer>>()
+
+/** Returns the links of a graph as pairs of node numbers, without those that lead out of it, and keeps them for the next time. */
+function pairsOf(graph: GraphData, linkEnd: LinkEnd): Int32Array<ArrayBuffer> {
+  const ready = pairsByGraph.get(graph)
+  if (ready) return ready
+  const { nodes, links } = graph
+  const index = new Map(nodes.map((node, i) => [node.id, i]))
+  const pairs = new Int32Array(links.length * 2)
+  let m = 0
+  for (const l of links) {
+    const s = index.get(linkEnd(l.source))
+    const t = index.get(linkEnd(l.target))
+    if (s === undefined || t === undefined) continue
+    pairs[m * 2] = s
+    pairs[m * 2 + 1] = t
+    m++
+  }
+  const found = pairs.subarray(0, m * 2)
+  pairsByGraph.set(graph, found)
+  return found
+}
+
+/** Puts the nodes of a graph where a settle has them. */
+function place({ nodes }: GraphData, positions: Float32Array) {
+  const n = Math.min(nodes.length, positions.length / 3)
+  for (let i = 0; i < n; i++) {
+    nodes[i].x = positions[i * 3]
+    nodes[i].y = positions[i * 3 + 1]
+    nodes[i].z = positions[i * 3 + 2]
+  }
+}
+
+/** Puts known nodes where they settled and new ones near their neighbours; returns false, and moves nothing, for a graph that a settle would lay out whole. */
+export function arrange(graph: GraphData, settings: LayoutSettings, linkEnd: LinkEnd): boolean {
+  if (graph.nodes.length === 0) return false
+  const { positions, anchors } = planSettle(graph, forcesOf(settings))
+  if (!anchors) return false
+  const complete = !anchors.fixed.includes(0)
+  place(graph, complete ? positions : placeNew(positions, pairsOf(graph, linkEnd), anchors))
+  return true
+}
+
 export function createSimulation(
   cb: SimulationCallbacks,
   linkEnd: LinkEnd,
@@ -70,16 +114,6 @@ export function createSimulation(
     if (type === 'end') return finish(active, positions)
     place(active.graph, positions)
     cb.onTick()
-  }
-
-  /** Puts the nodes of a graph where a settle has them. */
-  function place({ nodes }: GraphData, positions: Float32Array) {
-    const n = Math.min(nodes.length, positions.length / 3)
-    for (let i = 0; i < n; i++) {
-      nodes[i].x = positions[i * 3]
-      nodes[i].y = positions[i * 3 + 1]
-      nodes[i].z = positions[i * 3 + 2]
-    }
   }
 
   /** Ends a settle with its last positions, and remembers them. */
@@ -104,7 +138,7 @@ export function createSimulation(
     dist: number,
     settings: LayoutSettings = DEFAULT_SETTINGS[graph.dimensions],
   ) {
-    const { nodes, links, dimensions } = graph
+    const { nodes, dimensions } = graph
     stop()
     if (nodes.length === 0) return
     const searching = searchVisible.value !== null
@@ -112,27 +146,10 @@ export function createSimulation(
     const { positions, anchors } = planSettle(graph, forces)
     if (nodes.length === 1) return finish({ graph, forces }, positions)
 
-    const index = new Map<string, number>()
-    const radii = new Float32Array(nodes.length)
-    for (let i = 0; i < nodes.length; i++) {
-      const node = nodes[i]
-      index.set(node.id, i)
-      // Snapshotted here rather than read live in the worker: see the note on the collide force.
-      radii[i] = node.rw * 1.1
-    }
-
+    // Snapshotted here rather than read live in the worker: see the note on the collide force.
+    const radii = Float32Array.from(nodes, (node) => node.rw * 1.1)
     // Index pairs, so no string crosses the boundary and the worker needs no id map.
-    const pairs = new Int32Array(links.length * 2)
-    let m = 0
-    for (const l of links) {
-      const s = index.get(linkEnd(l.source))
-      const t = index.get(linkEnd(l.target))
-      if (s === undefined || t === undefined) continue
-      pairs[m * 2] = s
-      pairs[m * 2 + 1] = t
-      m++
-    }
-    const links2 = pairs.subarray(0, m * 2)
+    const pairs = pairsOf(graph, linkEnd).slice()
 
     active = { graph, forces }
     running = true
@@ -161,7 +178,7 @@ export function createSimulation(
         type: 'start',
         positions,
         radii,
-        links: links2,
+        links: pairs,
         dimensions,
         dist,
         settings: plain,
@@ -169,7 +186,6 @@ export function createSimulation(
         anchors,
         run: current,
       },
-      // `links2` may be a view onto `pairs`; transfer the backing buffer once.
       [positions.buffer, radii.buffer, pairs.buffer],
     )
   }

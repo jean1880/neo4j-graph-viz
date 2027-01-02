@@ -30,6 +30,27 @@ const query = ref('')
 /** Timings for the most recent load — the measurement baseline for the performance work. */
 const perf = ref<LoadPerf | null>(null)
 
+/** Lets the browser draw and answer input before the work goes on. */
+function nextTask(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve))
+}
+
+const SHORTEST_WAIT_S = 10
+const layoutWait = ref(0)
+let waitTimer: ReturnType<typeof setInterval> | undefined
+
+/** Counts down the seconds until the server takes the next request for a new layout. */
+function awaitLayout(seconds: number) {
+  const until = Date.now() + seconds * 1000
+  const count = () => {
+    layoutWait.value = Math.max(0, Math.ceil((until - Date.now()) / 1000))
+    if (layoutWait.value === 0) clearInterval(waitTimer)
+  }
+  clearInterval(waitTimer)
+  waitTimer = setInterval(count, 1000)
+  count()
+}
+
 const GROUP_STORAGE_KEY = 'graph-viz.selected-group.v1'
 
 function restoreGroup(): string {
@@ -213,8 +234,9 @@ export function useGraph() {
       if (opts.newLayout) params.layout = 'new'
       const res = await apiFetch('api/graph', params, { signal: mine.cancel.signal })
       if (!wanted()) return
-      if (res.status === 429) {
-        throw new Error(`the last new layout is too recent, try again in ${res.headers.get('retry-after') ?? 'a few'} s`)
+      if (res.status === 429 && opts.newLayout) {
+        awaitLayout(Number(res.headers.get('retry-after')) || SHORTEST_WAIT_S)
+        return
       }
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const body = await readGraph(res)
@@ -230,7 +252,7 @@ export function useGraph() {
         n.nameLower = n.name.toLowerCase()
         n.r = radiusOf(n.deg)
         // World radius is derived from the layout scale in buildBuffers, once it is known.
-        n.rw = 0
+        n.rw = n.r
         n.z ??= 0
         n.hx = n.x
         n.hy = n.y
@@ -238,6 +260,7 @@ export function useGraph() {
       }
       const shelf = apiUrl('api/graph', { dims: params.dims })
       const found = await findShelf(shelf)
+      await nextTask()
       if (!wanted()) return
       openShelf(shelf, nodes, found)
       const t3 = performance.now()
@@ -368,6 +391,7 @@ export function useGraph() {
     data,
     loading,
     error,
+    layoutWait,
     perf,
     selectedGroup,
     availableGroups,

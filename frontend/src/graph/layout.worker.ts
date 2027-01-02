@@ -148,7 +148,8 @@ async function startAround(msg: StartMessage, anchors: Anchors) {
     shown = paused
   }
   ctx.postMessage({ type: 'end', run, positions }, [positions.buffer])
-  console.info(`[layout] around · ${positions.length / 3} nodes · ${(performance.now() - t0).toFixed(0)} ms`)
+  const added = fixed.reduce((count, mark) => count - mark, fixed.length)
+  console.info(`[layout] around · ${added} of ${fixed.length} nodes new · ${(performance.now() - t0).toFixed(0)} ms`)
 }
 
 const GPU_BATCH = 4

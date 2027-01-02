@@ -21,6 +21,8 @@ const OPTIONS = {
   include: ['@deck.gl/core', '@deck.gl/layers', '@deck.gl/mesh-layers', '@luma.gl/engine', 'vue'],
 }
 
+const STILL = { strayed: 0, cameras: 1, whole: true }
+
 const CASES = {
   'nothing settles in the other mode before its graph is there, and the known nodes wait in place': [
     'switchMode', { early: 0, there: [3], moved: 0, fixed: 1000 },
@@ -42,6 +44,32 @@ const CASES = {
   ],
   'known nodes stay when a search comes and goes during a settle': ['searchDuringSettle', { moved: 0, fixed: 1000 }],
   'known nodes stay when the viewer is closed and opened again': ['comeBack', { alone: 0, moved: 0, loose: 0 }],
+  'no picture of a refresh moves a known node or the camera in 2D': [
+    'flatRefresh', { fitted: STILL, chosen: STILL, kept: true, nodes: 1010 },
+  ],
+  'no picture of a refresh moves a known node or the camera in 3D': [
+    'deepRefresh', { fitted: STILL, chosen: STILL, kept: true, nodes: 1010 },
+  ],
+  'a mode is fitted on the first visit and after that shown as the user left it': [
+    'roundTrip',
+    {
+      first: { waiting: STILL, fits: [true, true] },
+      back: { ...STILL, kept: true },
+      again: { ...STILL, kept: true },
+    },
+  ],
+  'a graph the page does not know is fitted, unless the user is moving the camera': [
+    'unknownGraph', { free: { changed: true, fits: true }, cameras: 1, kept: true },
+  ],
+  'a search stays as it is through a refresh, and known nodes are back at once when it ends': [
+    'searchInPlace', { refreshed: STILL, strayed: 0 },
+  ],
+  'a refresh goes on from where an unfinished settle had the nodes': [
+    'refreshUnfinished', { strayed: 0, kept: true, fixed: 0 },
+  ],
+  'a known table is in place and fitted from its first picture': [
+    'tableInPlace', { strayed: 0, fits: [true, true] },
+  ],
 }
 
 test('the viewer', async (t) => {

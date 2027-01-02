@@ -185,9 +185,9 @@ export function buildBuffers(
   for (let i = 0; i < n; i++) {
     const node = nodes[i]
     idIndex.set(node.id, i)
-    positions[i * 3] = node.x
-    positions[i * 3 + 1] = node.y
-    positions[i * 3 + 2] = node.z ?? 0
+    positions[i * 3] = node.hx ?? node.x
+    positions[i * 3 + 1] = node.hy ?? node.y
+    positions[i * 3 + 2] = node.hz ?? node.z ?? 0
     const [r, g, b] = rgbFor(node.label)
     baseRgb[i * 3] = r
     baseRgb[i * 3 + 1] = g
@@ -231,9 +231,8 @@ export function buildBuffers(
     idIndex,
   }
   syncFromNodes(buf, nodes)
-  rescaleNodes(buf, nodes, links, linkEnd, dimensions, nodeSize)
-  // Taken here, from the freshly-arrived server layout, and left alone from now on.
-  buf.baseEdgeScale = buf.edgeScale
+  rescaleNodes(buf, nodes, dimensions, nodeSize)
+  buf.baseEdgeScale = medianEdgeLength(positions, linkEnds)
   return buf
 }
 
@@ -252,15 +251,13 @@ export function buildBuffers(
 export function rescaleNodes(
   buf: Buffers,
   nodes: GraphNode[],
-  links: GraphLink[],
-  linkEnd: LinkEnd,
   dimensions: 2 | 3,
   /** The `nodeSize` slider: a multiplier on whichever radius rule the mode uses. */
   nodeSize = 1,
 ): void {
-  buf.edgeScale = medianEdgeLength(nodes, links, buf.idIndex, linkEnd)
+  buf.edgeScale = medianEdgeLength(buf.positions, buf.linkEnds)
 
-  const weights = nodes.map((node) => node.r).sort((a, b) => a - b)
+  const weights = Float64Array.from(nodes, (node) => node.r).sort()
   const medianWeight = Math.max(weights[Math.floor(weights.length / 2)] ?? 1, 0.001)
 
   if (dimensions === 2) {
@@ -286,26 +283,14 @@ export function rescaleNodes(
 }
 
 /** Median edge length of a layout — the scale its forces should be in equilibrium with. */
-function medianEdgeLength(
-  nodes: GraphNode[],
-  links: GraphLink[],
-  idIndex: Map<string, number>,
-  linkEnd: LinkEnd,
-): number {
-  if (links.length === 0) return 30
+function medianEdgeLength(at: Float32Array, ends: Int32Array): number {
   const lengths: number[] = []
-  const stride = Math.max(1, Math.floor(links.length / 2000))
-  for (let j = 0; j < links.length; j += stride) {
-    const s = idIndex.get(linkEnd(links[j].source))
-    const t = idIndex.get(linkEnd(links[j].target))
-    if (s === undefined || t === undefined) continue
-    lengths.push(
-      Math.hypot(
-        nodes[s].x - nodes[t].x,
-        nodes[s].y - nodes[t].y,
-        (nodes[s].z ?? 0) - (nodes[t].z ?? 0),
-      ),
-    )
+  const stride = Math.max(1, Math.floor(ends.length / 2 / 2000))
+  for (let j = 0; j < ends.length / 2; j += stride) {
+    const s = ends[j * 2] * 3
+    const t = ends[j * 2 + 1] * 3
+    if (s < 0 || t < 0) continue
+    lengths.push(Math.hypot(at[s] - at[t], at[s + 1] - at[t + 1], at[s + 2] - at[t + 2]))
   }
   if (lengths.length === 0) return 30
   lengths.sort((a, b) => a - b)
@@ -365,8 +350,6 @@ function syncLinks(buf: Buffers): void {
 export function applyPositions(
   buf: Buffers,
   nodes: GraphNode[],
-  links: GraphLink[],
-  linkEnd: LinkEnd,
   result: SearchResponse | null,
 ): void {
   if (!result) {
@@ -392,7 +375,7 @@ export function applyPositions(
   // These positions came from the server too — a search re-lays-out the surviving subgraph, and
   // a subgraph's natural edge length is not the whole graph's. Re-anchor the force scale to it,
   // or the forces would hold a 200-node result at the spacing of a 25 000-node hairball.
-  buf.baseEdgeScale = medianEdgeLength(nodes, links, buf.idIndex, linkEnd)
+  buf.baseEdgeScale = medianEdgeLength(buf.positions, buf.linkEnds)
 }
 
 /** Puts the links that the filters leave into drawing order, unless the filters are unchanged. */

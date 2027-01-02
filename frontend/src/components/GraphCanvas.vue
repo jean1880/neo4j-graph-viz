@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, toRaw, watch } from "vue";
 import {
   AmbientLight,
   Deck,
@@ -12,7 +12,7 @@ import {
 import { useGraph } from "../composables/useGraph";
 import { useLayoutSettings } from "../composables/useLayoutSettings";
 import { useSearch } from "../composables/useSearch";
-import { useViewMode } from "../composables/useViewMode";
+import { useViewMode, type Dimensions } from "../composables/useViewMode";
 import {
   applyPositions,
   buildBuffers,
@@ -37,9 +37,9 @@ import {
 import { buildLabels, type Label } from "../graph/labels";
 import { buildLayers, isNodesLayer, type Ring } from "../graph/layers";
 import { linksAt } from "../graph/share";
-import { createSimulation } from "../graph/simulation";
+import { arrange, createSimulation } from "../graph/simulation";
 import { isDrawn, type DrawState } from "../graph/state";
-import type { GraphNode } from "../types";
+import type { GraphData, GraphNode, SearchResponse } from "../types";
 
 /**
  * Coordinator for the canvas. It owns the deck.gl instance, the camera, and the buffers, and
@@ -76,7 +76,8 @@ const {
 
 const { query, searchResult, searchVisible, runSearch } = useSearch();
 const { dimensions } = useViewMode();
-const { settings } = useLayoutSettings();
+const { settings, settingsOf } = useLayoutSettings();
+const shownSettings = computed(() => settingsOf(data.value.dimensions));
 
 let deck: Deck<OrbitView | OrthographicView> | null = null;
 
@@ -88,7 +89,7 @@ let deck: Deck<OrbitView | OrthographicView> | null = null;
  * until the mode actually changes.
  */
 const deckView = computed(() =>
-  dimensions.value === 3
+  data.value.dimensions === 3
     ? new OrbitView({ orbitAxis: "Y" })
     : new OrthographicView({}),
 );
@@ -96,6 +97,14 @@ let buf: Buffers | null = null;
 const revision = ref(0);
 const view = ref<ViewState>({ ...INITIAL_VIEW });
 let userMovedCamera = false;
+let handOnCamera = false;
+let lastGesture = -Infinity;
+const GESTURE_GAP_MS = 300;
+
+/** Tells whether the user is moving the camera; steps of a wheel that follow each other closely count as one move. */
+function cameraInHand(): boolean {
+  return handOnCamera || performance.now() - lastGesture < GESTURE_GAP_MS;
+}
 
 const term = computed(() => query.value.trim().toLowerCase());
 
@@ -110,13 +119,13 @@ function drawState(): DrawState {
   return {
     nodes: data.value.nodes,
     selectedGroup: selectedGroup.value,
-    hidden: hidden.value,
+    hidden: toRaw(hidden.value),
     surviving: searchVisible.value,
     focusId: focusId.value,
     selectedId: selectedId.value,
     focusNodeIds: focusNodeIds.value,
     term: term.value,
-    dimensions: dimensions.value,
+    dimensions: data.value.dimensions,
     isolatedLabel: isolatedLabel.value,
   };
 }
@@ -332,9 +341,9 @@ function paint() {
       revision: revision.value,
       ring: selectionRing(),
       linkCount: linkCount(buf, el.value),
-      dimensions: dimensions.value,
-      linkThickness: settings.value.linkThickness,
-      nodeSize: settings.value.nodeSize,
+      dimensions: data.value.dimensions,
+      linkThickness: shownSettings.value.linkThickness,
+      nodeSize: shownSettings.value.nodeSize,
       onHover,
       onClick,
     }),
@@ -393,6 +402,10 @@ function followGraph() {
 
 // --- simulation --------------------------------------------------------------------------------
 let tickCount = 0;
+let following = true;
+let settled = false;
+let settleTimer: number | undefined;
+let relayoutTimer: number | undefined;
 
 /**
  * Mirror the layout into the GPU buffers and re-derive node sizes from it.
@@ -407,14 +420,7 @@ let tickCount = 0;
 function syncAndRescale() {
   if (!buf) return;
   syncFromNodes(buf, data.value.nodes);
-  rescaleNodes(
-    buf,
-    data.value.nodes,
-    data.value.links,
-    linkEnd,
-    dimensions.value,
-    settings.value.nodeSize,
-  );
+  rescaleNodes(buf, data.value.nodes, data.value.dimensions, shownSettings.value.nodeSize);
 }
 
 const sim = createSimulation(
@@ -445,8 +451,8 @@ const sim = createSimulation(
       // single assignment it read as the view lurching on its own a second after load; travelled
       // over half a second it reads as the camera following the graph, and the viewer keeps track
       // of where everything went. A camera the user has already taken hold of is left alone.
-      //
-      followGraph();
+      settled = true;
+      if (following) followGraph();
       render();
     },
   },
@@ -460,33 +466,108 @@ function inMode(): boolean {
   return data.value.dimensions === dimensions.value;
 }
 
-/** Settles the chosen table or the search result with its hidden types, unless a graph for the other mode is on its way. */
-function settle() {
-  if (!buf || !inMode()) return;
+/** Returns the part of the graph that settles together: the chosen table or the search result, with its hidden types. */
+function settlingGraph(): GraphData {
   const state = { ...drawState(), hidden: NO_TYPES };
-  const activeNodes = state.nodes.filter((n) => isDrawn(state, n));
-  const active = new Set(activeNodes.map((n) => n.id));
-  const activeLinks = data.value.links.filter(
+  const nodes = state.nodes.filter((n) => isDrawn(state, n));
+  if (nodes.length === state.nodes.length) return data.value;
+  const active = new Set(nodes.map((n) => n.id));
+  const links = data.value.links.filter(
     (l) => active.has(linkEnd(l.source)) && active.has(linkEnd(l.target)),
   );
-  // `baseEdgeScale`, never `edgeScale`: the forces must be scaled to the layout the server
-  // produced, not to the one they themselves have already expanded.
-  sim.start(
-    { ...data.value, nodes: activeNodes, links: activeLinks },
-    buf.baseEdgeScale,
-    settings.value,
-  );
+  return { ...data.value, nodes, links };
 }
 
-function rebuild() {
-  buf = buildBuffers(
-    data.value.nodes,
-    data.value.links,
-    linkEnd,
-    dimensions.value,
-    settings.value.nodeSize,
-  );
+/** Settles what is on screen, with the camera following at the end if asked to, unless a graph for the other mode is on its way. */
+function settle({ follow = true } = {}) {
+  window.clearTimeout(settleTimer);
+  if (!buf || !inMode()) return;
+  following = follow;
+  settled = false;
+  // `baseEdgeScale`, never `edgeScale`: the forces must be scaled to the layout the server
+  // produced, not to the one they themselves have already expanded.
+  sim.start(settlingGraph(), buf.baseEdgeScale, shownSettings.value);
+}
+
+/** Puts the nodes of the chosen table where the page remembers them, and tells whether it knew enough of them. */
+function arrangeTable(): boolean {
+  return arrange(settlingGraph(), shownSettings.value, linkEnd);
+}
+
+/** How the user left a graph: the camera, what was shown with it, and where nodes were that no finished settle remembers. */
+interface Visit {
+  view: ViewState;
+  moved: boolean;
+  group: string;
+  search: SearchResponse | null;
+  unfinished: Map<string, GraphNode>;
+  edgeScale: number;
+  settled: boolean;
+}
+const visits = new Map<Dimensions, Visit>();
+const LEAST_KNOWN = 0.75;
+
+/** Remembers how a graph looked that is about to be replaced. */
+function leave({ nodes, dimensions: mode }: GraphData) {
+  if (!buf || nodes.length === 0) return;
+  const surviving = searchVisible.value;
+  const loose = nodes.filter(({ id }) => (surviving ? surviving.has(id) : !settled));
+  visits.set(mode, {
+    view: tween?.to ?? view.value,
+    moved: userMovedCamera,
+    group: selectedGroup.value,
+    search: searchResult.value,
+    unfinished: new Map(loose.map((node) => [node.id, node])),
+    edgeScale: buf.baseEdgeScale,
+    settled,
+  });
+}
+
+/** Puts nodes where an unfinished settle or a search had them, and tells whether it could; outside a search the server must still have most of them in the same place. */
+function putBack(nodes: GraphNode[], { search, unfinished }: Visit): boolean {
+  const pairs: [GraphNode, GraphNode][] = [];
+  for (const node of nodes) {
+    const old = unfinished.get(node.id);
+    if (!old) continue;
+    const sameHome = old.hx === node.hx && old.hy === node.hy && old.hz === node.hz;
+    if (search || sameHome) pairs.push([node, old]);
+  }
+  if (!search && pairs.length < nodes.length * LEAST_KNOWN) return false;
+  for (const [node, { x, y, z }] of pairs) Object.assign(node, { x, y, z });
+  return true;
+}
+
+/** Shows the graph that has arrived: with known nodes and the camera where the user left them, or fitted when it is new to the page. */
+function arrive(sameMode: boolean) {
+  const { nodes, links, dimensions: mode } = data.value;
+  const last = visits.get(mode);
+  visits.delete(mode);
+  const back = last?.group === selectedGroup.value && last.search === searchResult.value ? last : null;
+  const searching = searchResult.value !== null;
+  const remembered = !searching && arrangeTable();
+  const known = remembered || (back !== null && putBack(nodes, back));
+  buf = buildBuffers(nodes, links, linkEnd, mode, shownSettings.value.nodeSize);
+  if (searching && back) buf.baseEdgeScale = back.edgeScale;
   applyStyle(buf);
+
+  const kept = known ? back : null;
+  const follow = !kept || !(remembered || searching);
+  if (!sameMode) {
+    cancelTween();
+    handOnCamera = false;
+    view.value = kept?.view ?? { ...INITIAL_VIEW };
+  }
+  if (kept) userMovedCamera = kept.moved;
+  else {
+    userMovedCamera = sameMode && cameraInHand();
+    if (!userMovedCamera) fitToVisible({ animate: false });
+  }
+  render();
+
+  window.clearTimeout(relayoutTimer);
+  window.clearTimeout(settleTimer);
+  settled = searching && kept?.settled === true;
+  if (!settled) settleTimer = window.setTimeout(() => settle({ follow }), 50);
 }
 
 // --- interaction -------------------------------------------------------------------------------
@@ -546,7 +627,7 @@ function onResize() {
 // --- lifecycle ---------------------------------------------------------------------------------
 onMounted(() => {
   if (!el.value) return;
-  rebuild();
+  arrive(false);
 
   deck = new Deck<OrbitView | OrthographicView>({
     parent: el.value,
@@ -583,10 +664,14 @@ onMounted(() => {
         // Genuine input outranks a camera move in flight.
         cancelTween();
         userMovedCamera = true;
+        lastGesture = performance.now();
       }
       view.value = viewState as unknown as ViewState;
       labelsDirty = true;
       render();
+    },
+    onInteractionStateChange: ({ isDragging, isPanning, isZooming, isRotating }) => {
+      handOnCamera = Boolean(isDragging || isPanning || isZooming || isRotating);
     },
     // A click that hits no node still has to clear the selection; deck.gl reports that as a
     // pick with no layer rather than a separate background event.
@@ -605,35 +690,15 @@ onMounted(() => {
   });
 
   render();
-  window.setTimeout(() => {
-    if (!userMovedCamera) fitToVisible({ animate: false });
-    settle();
-  }, 50);
 
   el.value.addEventListener("contextmenu", onContextMenu);
   window.addEventListener("resize", onResize);
 });
 
-// Reload → rebuild every buffer from scratch, refit, and settle again.
-//
-// **This framing snaps, and must.** A camera move is only meaningful when its start and end frame
-// the *same* content. This path replaces the content wholesale — it is also how a 2D/3D switch
-// arrives, since changing dimensionality refetches a layout computed by a different algorithm, in
-// different coordinates, at a different scale. The old pose describes a graph that no longer
-// exists, so interpolating from it flies the camera through empty space: animating here showed a
-// blank canvas mid-transition. The eye accepts an instant reframe when the scene changed with it.
-//
-// The correction *after* the settle is the one that animates — there the content is the same and
-// only its extent has grown.
-watch(data, () => {
+watch(data, (_, old) => {
+  leave(old);
   sim.stop();
-  rebuild();
-  userMovedCamera = false;
-  render();
-  window.setTimeout(() => {
-    if (!userMovedCamera) fitToVisible({ animate: false });
-    settle();
-  }, 50);
+  arrive(old.dimensions === data.value.dimensions);
 });
 
 // Highlight-only changes: one buffer pass, no re-settle. Moving the graph because the cursor
@@ -652,11 +717,11 @@ watch(selectedGroup, () => {
   sim.stop();
   labelsDirty = true;
   userMovedCamera = false;
+  if (!searchResult.value && arrangeTable()) syncAndRescale();
   restyleAndRender();
   fitToVisible({ animate: false });
   settle();
 });
-
 
 // --- settings ----------------------------------------------------------------------------------
 // Only one slider is purely cosmetic. Link thickness changes a stroke width and nothing else, so
@@ -682,25 +747,18 @@ watch(() => settings.value.linkThickness, render);
  * Debounced because a dragged slider emits a value per pixel of travel, and a simulation restart
  * per pixel would be unusable.
  */
-let relayoutTimer: number | undefined;
 watch(
   () => [
+    dimensions.value,
     settings.value.nodeSize,
     settings.value.linkDistance,
     settings.value.repel,
     settings.value.linkForce,
     settings.value.centreForce,
   ],
-  () => {
-    if (!buf || !inMode()) return;
-    rescaleNodes(
-      buf,
-      data.value.nodes,
-      data.value.links,
-      linkEnd,
-      dimensions.value,
-      settings.value.nodeSize,
-    );
+  ([mode], [oldMode]) => {
+    if (!buf || !inMode() || mode !== oldMode) return;
+    rescaleNodes(buf, data.value.nodes, dimensions.value, settings.value.nodeSize);
     restyleAndRender();
     window.clearTimeout(relayoutTimer);
     relayoutTimer = window.setTimeout(settle, 160);
@@ -712,7 +770,8 @@ watch(
 watch(searchResult, (r) => {
   if (!buf) return;
   sim.stop();
-  applyPositions(buf, data.value.nodes, data.value.links, linkEnd, r);
+  applyPositions(buf, data.value.nodes, r);
+  if (!r && arrangeTable()) syncAndRescale();
   restyleAndRender();
   // Recentre, but keep the zoom the user is at. Clearing the search returns to the whole graph,
   // where a full refit is what you want — a preserved zoom would leave you inside a fragment.
@@ -727,27 +786,8 @@ watch(searchResult, (r) => {
   }
 });
 
-// Switching dimension re-runs the simulation in the new number of dimensions — a flat layout
-// has no depth to reveal, so this is a re-settle rather than a camera change. The camera refits
-// once it has something with actual extent to frame.
 watch(dimensions, () => {
   sim.stop();
-  // **Reset the camera, do not carry it across.**
-  //
-  // An orthographic `zoom` and an orbit `zoom` are not the same quantity. 2D clamps at
-  // `maxZoom: 12`, and handing a scale of 2^12 to `OrbitView` collapses its near/far planes into a
-  // degenerate projection — deck reports `Pixel project matrix not invertible` and draws nothing.
-  // Zoomed in far enough, switching to 3D therefore produced a blank canvas.
-  //
-  // There is nothing to preserve anyway: the two modes are different layouts in different
-  // coordinates (see .claude/AGENTS.md), so a pose from one says nothing about the other. Starting neutral
-  // also gives the post-load fit a sane camera to frame from.
-  cancelTween();
-  view.value = { ...INITIAL_VIEW };
-  userMovedCamera = false;
-  // Refetch rather than re-settle in place: the backend computes a real octree layout for 3D,
-  // which is a far better starting point than inflating a flat one. The `data` watcher below
-  // rebuilds the buffers, refits, and settles once it lands.
   void load();
 });
 
@@ -778,6 +818,7 @@ onBeforeUnmount(() => {
   sim.dispose();
   window.clearTimeout(searchTimer);
   window.clearTimeout(relayoutTimer);
+  window.clearTimeout(settleTimer);
   // A frame already requested would otherwise fire after `deck` is finalized.
   if (frame) cancelAnimationFrame(frame);
   frame = 0;

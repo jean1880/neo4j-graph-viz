@@ -53,8 +53,11 @@ console.info = () => {}
 globalThis.window = {}
 globalThis.location = { origin: 'http://graph.test' }
 globalThis.indexedDB = { open }
-/** Answers with a stored reply of the server. */
+/** Answers with a stored reply of the server, or refuses a new layout. */
 globalThis.fetch = async (input) => {
+  if (new URL(input).searchParams.get('layout') === 'new') {
+    return new Response(null, { status: 429, headers: { 'retry-after': '2' } })
+  }
   const dims = new URL(input).searchParams.get('dims')
   const body = await readFile(new URL(`data/steady-${dims}d-${version}.bin`, import.meta.url))
   return new Response(body, { headers: { 'content-type': 'application/octet-stream' } })
@@ -66,7 +69,7 @@ const { useViewMode } = await vite.ssrLoadModule('/src/composables/useViewMode.t
 const { DEFAULT_SETTINGS } = await vite.ssrLoadModule('/src/graph/settings.ts')
 const { forcesOf, planSettle, shelve } = await vite.ssrLoadModule('/src/graph/steady.ts')
 
-const { data, load } = useGraph()
+const { data, error, layoutWait, load, loading, stats } = useGraph()
 const mode = useViewMode()
 const forces = forcesOf(DEFAULT_SETTINGS[2])
 
@@ -106,6 +109,18 @@ async function comeBack() {
   await soon('the dropped request', other)
   assert.equal(data.value.nodes.length, 1010)
 }
+
+test('a new layout that comes too soon keeps the graph and counts down the wait', async () => {
+  configureGraphApi({ baseUrl: '/early' })
+  await soon('the graph', load())
+  const shown = data.value
+  const counts = stats.value
+  await soon('the refusal', load({ newLayout: true }))
+  assert.equal(data.value, shown)
+  assert.deepEqual([error.value, loading.value, stats.value, layoutWait.value], [null, false, counts, 2])
+  await until('the next second', () => layoutWait.value === 1)
+  await until('the end of the wait', () => layoutWait.value === 0)
+})
 
 test('a refresh that was left while it read the stored places changes nothing', async () => {
   const { left, answer } = await abandon('left')

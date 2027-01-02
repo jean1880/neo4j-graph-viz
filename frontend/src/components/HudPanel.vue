@@ -6,7 +6,7 @@ import LayoutSettings from './LayoutSettings.vue'
 import TableSelector from './TableSelector.vue'
 import TypeLegend from './TypeLegend.vue'
 
-const { stats, loading, error, load, selectedGroup, nodeById } = useGraph()
+const { stats, loading, error, layoutWait, load, selectedGroup, nodeById } = useGraph()
 const { query, searchResult, searching, searchError, breadth, runSearch, clearSearch } =
   useSearch()
 
@@ -78,6 +78,9 @@ const pill = 'rounded-full border border-border-strong px-1.25 text-xs'
     >
       New layout
     </button>
+    <p v-if="layoutWait > 0" class="-mt-2 mb-3 text-sm text-fg-muted" role="timer">
+      New layout possible again in {{ layoutWait }} s
+    </p>
     <TableSelector class="mb-3" />
     <input
       v-model="query"

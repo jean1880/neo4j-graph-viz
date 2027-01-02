@@ -5,7 +5,9 @@ import { useGraph } from '/src/composables/useGraph.ts'
 import { useLayoutSettings } from '/src/composables/useLayoutSettings.ts'
 import { useSearch } from '/src/composables/useSearch.ts'
 import { useViewMode } from '/src/composables/useViewMode.ts'
+import { camera, filmed, fits, judge, letGo, look } from './frames.js'
 
+const TWEEN_MS = 700
 const QUIET_MS = 400
 const PATIENCE_MS = 60_000
 
@@ -130,6 +132,10 @@ function releaseEnds() {
   for (const pass of heldEnds.splice(0)) pass()
 }
 
+const style = document.createElement('style')
+style.textContent = '.absolute { position: absolute } .inset-0 { inset: 0 }'
+document.head.append(style)
+
 /** Shows the viewer's canvas in the page. */
 function mount() {
   const element = document.createElement('div')
@@ -147,13 +153,13 @@ function unmount() {
 }
 
 /** Opens a canvas with a past of its own, lets the first graph settle and returns where its nodes ended up. */
-async function open(name, { hide, split = false } = {}) {
+async function open(name, { hide, split = false, dims = 2 } = {}) {
   releaseReplies()
   releaseEnds()
   unmount()
   await until('the last load', () => !graph.loading.value)
   version = 'before'
-  mode.set(2)
+  mode.set(dims)
   sliders.reset()
   twoTables = split
   graph.showAllLabels()
@@ -161,6 +167,7 @@ async function open(name, { hide, split = false } = {}) {
   search.clearSearch()
   configureGraphApi({ baseUrl: `/${name}` })
   latest = null
+  graph.data.value = { nodes: [], links: [], dimensions: dims, shelf: '' }
   mount()
   void graph.load()
   await until('a first graph', () => latest !== null && graph.data.value.nodes.length > 0)
@@ -349,7 +356,140 @@ async function slideDuringSettle() {
   return { ...found, later: moved(wide) }
 }
 
+/** Waits until nothing settles any more and the camera has come to rest. */
+async function calm() {
+  await rest()
+  await pause(TWEEN_MS)
+}
+
+/** Films the viewer until it is calm again after something was done to it. */
+function film(act) {
+  return filmed(graph, async () => {
+    act()
+    await calm()
+  })
+}
+
+/** Refreshes with new nodes at the fitted view, and again from a view the user chose. */
+async function refreshInPlace(dims) {
+  await open(`still${dims}`, { dims })
+  await pause(TWEEN_MS)
+  const before = places()
+  version = 'after'
+  const fitted = judge(await film(() => graph.load({ refresh: true })), before)
+  look({ target: [40, -30, dims === 3 ? 20 : 0], zoom: 1.5, rotationX: 10, rotationOrbit: 70 })
+  await calm()
+  const pose = camera()
+  const chosen = judge(await film(() => graph.load({ refresh: true })), places())
+  return { fitted, chosen, kept: camera() === pose, nodes: graph.data.value.nodes.length }
+}
+
+/** Visits the other mode for the first time, and then each mode again, with a view of its own in both. */
+async function roundTrip() {
+  const flat = await open('trip')
+  look({ target: [40, -30, 0], zoom: 1.5 })
+  await calm()
+  const flatPose = camera()
+  holdReplies = 3
+  const waiting = await filmed(graph, async () => {
+    mode.set(3)
+    await until('the request', () => heldReplies.length > 0)
+    graph.setHover([...flat.keys()][0])
+    await pause(TWEEN_MS)
+    graph.setHover(null)
+  })
+  const arrived = (await film(releaseReplies)).filter(({ dimensions }) => dimensions === 3)
+  const homes = new Map(graph.data.value.nodes.map(({ id, hx, hy, hz }) => [id, [hx, hy, hz]]))
+  const first = { waiting: judge(waiting, flat), fits: [fits(arrived[0], homes), fits(arrived.at(-1))] }
+
+  look({ target: [10, 20, 30], zoom: 0.5, rotationX: 10, rotationOrbit: 70 })
+  await calm()
+  const deep = places()
+  const deepPose = camera()
+  const visits = {}
+  for (const [name, dims, spots, pose] of [['back', 2, flat, flatPose], ['again', 3, deep, deepPose]]) {
+    const frames = (await film(() => mode.set(dims))).filter(({ dimensions }) => dimensions === dims)
+    visits[name] = { ...judge(frames, spots), kept: camera() === pose }
+  }
+  return { first, ...visits }
+}
+
+/** Brings in a graph this page knows nothing about, first with the camera free and then with a hand on it. */
+async function unknownGraph() {
+  await open('known')
+  look({ target: [40, -30, 0], zoom: 1.5 })
+  await calm()
+  configureGraphApi({ baseUrl: '/unknown' })
+  const old = graph.data.value
+  const frames = (await film(() => graph.load())).filter(({ whole }) => whole)
+  const free = { changed: graph.data.value !== old, fits: fits(frames.at(-1)) }
+  configureGraphApi({ baseUrl: '/stranger' })
+  look({ target: [40, -30, 0], zoom: 1.5 }, { hold: true })
+  await pause(TWEEN_MS)
+  const pose = camera()
+  const held = judge(await film(() => graph.load()), new Map())
+  const kept = camera() === pose
+  letGo()
+  return { free, cameras: held.cameras, kept }
+}
+
+/** Refreshes while a search is shown, and clears the search after that. */
+async function searchInPlace() {
+  const before = await open('found')
+  search.query.value = 'x'
+  await until('the search', () => search.searchResult.value !== null)
+  await calm()
+  const spots = new Map([...places()].slice(0, 50))
+  version = 'after'
+  const refreshed = judge(await film(() => graph.load({ refresh: true })), spots)
+  const cleared = judge(await film(() => search.clearSearch()), before)
+  return { refreshed, strayed: cleared.strayed }
+}
+
+/** Refreshes while everything is still on its way to new places. */
+async function refreshUnfinished() {
+  await open('unfinished')
+  await pause(TWEEN_MS)
+  holdEnds = true
+  sliders.set('linkDistance', 2)
+  await until('the last step', () => heldEnds.length > 0)
+  await pause(TWEEN_MS)
+  const midway = places()
+  const pose = camera()
+  version = 'after'
+  const old = graph.data.value
+  const frames = await filmed(graph, async () => {
+    void graph.load({ refresh: true })
+    await until('the graph', () => graph.data.value !== old)
+    await pause(TWEEN_MS)
+  })
+  releaseEnds()
+  await calm()
+  const first = frames.find(({ at }) => at.size > midway.size)
+  return { strayed: judge([first], midway).strayed, kept: first.camera === pose, fixed: latest.fixed }
+}
+
+/** Chooses a table that the page knows, after a refresh that came while another was shown. */
+async function tableInPlace() {
+  await open('shelves', { split: true })
+  const [here, there] = graph.availableGroups.value
+  const before = new Map([...places()].filter(([id]) => graph.nodeById.value.get(id).group === here))
+  graph.setGroup(there)
+  await calm()
+  void graph.load({ refresh: true })
+  await calm()
+  const frames = await film(() => graph.setGroup(here))
+  return { strayed: judge(frames, before).strayed, fits: [fits(frames[0]), fits(frames.at(-1))] }
+}
+
 const SCENARIOS = {
+  flatRefresh: () => refreshInPlace(2),
+  deepRefresh: () => refreshInPlace(3),
+  roundTrip,
+  unknownGraph,
+  searchInPlace,
+  refreshUnfinished,
+  tableInPlace,
   switchMode,
   switchOnArrival,
   switchTwice,
