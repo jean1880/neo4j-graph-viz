@@ -204,32 +204,36 @@ Forces at 60 000 nodes against all pairs, as a share of the root mean square for
 | Spread out | 0.9% | 2.1% |
 | Nine nodes in ten in six places | 0.9% | 2.4% |
 
-Full settle, 89 ticks, headless Chromium, RTX 4080. Medians of three or four runs with the load
-between 35 and 50 on 16 cores, so the wall times are pessimistic and vary by about a fifth. Card time
-comes from GPU timestamps and is steadier.
+Full settle, 89 ticks, headless Chromium, RTX 4080. Medians of three or more runs with the load
+between 4 and 36 on 16 cores. Wall times vary with the load, by a third or more at the larger sizes.
+
+Card time comes from GPU timestamps, but it is not steady either: runs of one size fall into a fast
+and a slow group, as much as twice apart (250 000 spread nodes: 0.23 to 0.55 s). The slow runs take
+more steps. The version before the last fixes does the same, and the cause was not found. To compare
+two versions, take several runs of each in turns.
 
 | Nodes | Every pair | Tree | Card time, tree | Longest step on the card |
 |---|---|---|---|---|
-| 60 000 | 1.4 s | **0.8 s** | 0.05 s | 1.0 ms |
-| 250 000 | 15.9 s (one run) | **3.4 s** | 0.23 s | 5.4 to 10.2 ms |
-| 1 000 000 | not run | **17 s** | 1.8 s | 8.3 to 9.6 ms |
-| 250 000, in six places | not run | **3.0 s** | 0.15 s | 2.1 to 11.4 ms |
-| 1 000 000, in six places | not run | **14 s** | 1.5 s | 7.2 to 11.6 ms |
+| 60 000 | 1.5 s | **0.7 s** | 0.05 s | 1.0 to 1.3 ms |
+| 250 000 | 17 s (one run) | **3.2 s** | 0.31 s | 6.5 to 11 ms |
+| 1 000 000 | not run | **15 s** | 2.5 s | 9.5 to 27 ms |
+| 250 000, in six places | not run | **2.9 s** | 0.18 s | 2.5 to 3.5 ms |
+| 1 000 000, in six places | not run | **12 s** | 0.64 s | 5.1 to 6.9 ms |
 
-From 60 000 to 1 000 000 nodes the time grows 21 times; the square would be 278 times. Most of it is
+From 60 000 to 1 000 000 nodes the time grows about 22 times; the square would be 278 times. Most of it is
 now the sort and the copies on the CPU, in the worker: the page kept drawing with no gap over 27 ms
 while a million nodes settled. That page drew no graph. The viewer itself still writes every position
 back into its node objects after each update, which is slow at a million nodes. The server layout for
 the 1 000 000 row used 60 iterations instead of 300.
 
-**Where it switches: 15 000 nodes.** With a steady load near 25, medians of five:
+**Where it switches: 15 000 nodes.** With the load between 25 and 30, medians of five:
 
 | Nodes | Every pair | Tree | Card time, every pair | Card time, tree |
 |---|---|---|---|---|
-| 10 000 | 230 ms | 370 ms | 92 ms | 29 ms |
-| 15 000 | 249 ms | 372 ms | 137 ms | 32 ms |
-| 20 000 | 345 ms | 423 ms | 190 ms | 34 ms |
-| 30 000 | 460 ms | 522 ms | 290 ms | 38 ms |
+| 10 000 | 261 ms | 381 ms | 89 ms | 30 ms |
+| 15 000 | 271 ms | 411 ms | 137 ms | 35 ms |
+| 20 000 | 383 ms | 434 ms | 204 ms | 36 ms |
+| 30 000 | 487 ms | 560 ms | 303 ms | 40 ms |
 
 On this card the clock favours every pair up to somewhere between 30 000 and 60 000 nodes. The switch
 is lower because the cost of every pair is card time, which a slower card multiplies, and the tree
@@ -263,19 +267,19 @@ has decayed, with steps of at least 8 192 nodes so that the card stays full, tak
 The same cells, over a Hilbert curve through the volume. Forces at 60 000 nodes against all pairs: 2.3%
 RMS error spread out and 1.9% packed into six places, with 99th percentiles of 5.1% and 4.5%.
 
-Same measurement as in 2D. The load was between 46 and 54 up to 250 000 nodes, and between 11 and 39
-for every pair at 250 000 and for the 1 000 000 rows, so compare card times rather than wall times.
+Same measurement as in 2D. The load was between 25 and 30 up to 20 000 nodes, between 5 and 12 for
+60 000 and for every pair at 250 000, and between 13 and 36 for the other rows.
 
 | Nodes | Every pair | Tree | Card time, every pair | Card time, tree | Longest step on the card |
 |---|---|---|---|---|---|
-| 10 000 | 307 ms | 418 ms | 93 ms | 132 ms | 2.5 ms |
-| 15 000 | 304 ms | 434 ms | 148 ms | 149 ms | 2.9 ms |
-| 20 000 | 411 ms | 534 ms | 208 ms | 154 ms | 2.7 ms |
-| 60 000 | 1.4 s | **1.1 s** | 1.03 s | 0.21 s | 3.8 ms |
-| 250 000 | 13.1 s (one run) | **4.9 s** | 11.8 s | 0.95 s | 7.1 ms |
-| 1 000 000 | not run | **15 s** | not run | 4.2 s | 9.8 ms |
-| 250 000, in six places | not run | **4.2 s** | not run | 0.89 s | 7.7 ms |
-| 1 000 000, in six places | not run | **12 s** | not run | 3.0 s | 9.1 ms |
+| 10 000 | 263 ms | 374 ms | 89 ms | 133 ms | 2.0 ms |
+| 15 000 | 261 ms | 388 ms | 138 ms | 144 ms | 2.4 ms |
+| 20 000 | 372 ms | 502 ms | 204 ms | 151 ms | 2.5 ms |
+| 60 000 | 1.5 s | **0.9 s** | 1.12 s | 0.24 s | 3.8 ms |
+| 250 000 | 17 s (one run) | **4.0 s** | 14.5 s | 1.0 s | 6.8 ms |
+| 1 000 000 | not run | **17 s** | not run | 3.8 s | 7.4 to 8.1 ms |
+| 250 000, in six places | not run | **4.4 s** | not run | 0.99 s | 6.5 to 9.1 ms |
+| 1 000 000, in six places | not run | **15 s** | not run | 2.1 s | 7 to 10 ms |
 
 Both methods cost the card the same at 15 000 nodes, so the switch stays there in 3D too.
 
