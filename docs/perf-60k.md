@@ -437,3 +437,52 @@ again, so the same objects are now kept until a buffer changes. deck.gl shifts t
 by its place in the list, so an empty extra layer changed 3D pictures; the layer for highlighted links
 exists only while it has links. And a slow page does not take every wheel step: set the zoom directly,
 or the two sides of a comparison show different views.
+
+
+## Done: the server layout uses all cores
+
+`src/layout/tree.rs`. At 1 000 000 nodes and 3 000 000 links a layout kept between one and three of 16
+threads busy. Clocks around each step, one run in 2D with 300 iterations, before the change:
+
+| Step | Time | Threads |
+|---|---|---|
+| Tree: put the nodes in, one after the other | **42.3 s** | 1 |
+| Tree: centres of mass | **8.7 s** | 1 |
+| Forces on every node | 7.7 s | all |
+| Tree: bounds of the graph | 0.1 s | 1 |
+| Everything else (list of links, freeing the tree, link lengths, places by id) | about 0.3 s | 1 |
+| Whole layout | 59 s | |
+
+So 87% of the time was the tree, on one core. With the same clocks after the change: tree 3.8 s, forces
+4.8 s, whole layout 8.8 s.
+
+**The tree is now built from the top down.** The nodes of a square are sorted into its quarters, and the
+quarters are built at the same time. The cells lie in memory in the order in which they are visited, each with
+the number of cells inside it, so a visit is one pass forward that skips what is far away. Nodes close
+together are handled one after the other, because they visit nearly the same cells.
+
+Before and after on the same computer (Ryzen 7 9800X3D, 8 cores and 16 threads) in turns, 300 iterations,
+three links per node. Other builds ran meanwhile, with the load between 8 and 22, and the old code suffered
+most from them. Measured with `make bench-layout`, its program copied into the old version for the comparison:
+
+| Nodes | Before | After | Processor time, before | after |
+|---|---|---|---|---|
+| 1 000 000, 2D, three runs each | 56, 85, 115 s | **10, 12, 14 s** | 151 to 216 s | 112 to 120 s |
+| 1 000 000, 3D, two runs each | 93, 110 s | **11, 13 s** | 217 to 232 s | 118 to 126 s |
+| 60 000, 2D, median of five | 1.90 s | **0.54 s** | 7.2 s | 6.9 s |
+| 60 000, 3D, median of five | 2.04 s | **0.52 s** | 8.8 s | 7.3 s |
+
+After the change 8 to 11 threads were busy on average at 1 000 000 nodes, next to the other builds. By the
+number of threads (`RAYON_NUM_THREADS`), 2D, one run each:
+
+| Threads | 60 000, before | 60 000, after | 1 000 000, after |
+|---|---|---|---|
+| 1 | 5.09 s | 3.30 s | 86 s |
+| 4 | 2.48 s | 0.92 s | 23 s |
+| 16 | 1.91 s | 0.54 s | 10 to 14 s |
+
+**No node moves.** Every position is the same to the last bit as before, in 2D and 3D, at both sizes and with
+1, 4 and 16 threads, so stored layouts stay valid. Sums of rounded numbers depend on their order, so each
+cell still adds up its nodes in the order of the graph. That holds for an oddity too: a cell that is divided
+leaves its first node out of its mass and its centre. Correcting that would move every node
+once. The tests compare with fingerprints taken from the old code.
