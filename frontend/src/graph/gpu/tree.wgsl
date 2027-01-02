@@ -5,12 +5,8 @@ struct Level {
   childCount: u32,
 };
 
-// A tree over the slots from start to end, and whether another tree with the links comes after it.
 struct Levels {
   top: u32,
-  start: u32,
-  end: u32,
-  more: u32,
   table: array<vec4<u32>, 16>,
 };
 
@@ -105,14 +101,6 @@ fn scatter(i: u32) -> vec3<f32> {
   return vec3<f32>(vec2<f32>(cos(angle), sin(angle)) * sqrt(1.0 - z * z), z) * reach;
 }
 
-// The first slot of the tree and the one after its last.
-fn slots() -> vec2<u32> {
-  if (SOME_FIXED) {
-    return vec2<u32>(levels.start, levels.end);
-  }
-  return vec2<u32>(0u, P.n);
-}
-
 // Copies each node into curve order.
 @compute @workgroup_size(256)
 fn gather(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -120,10 +108,6 @@ fn gather(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
   let node = order[gid.x];
-  if (node >= P.n) {
-    markBroken();
-    return;
-  }
   sorted[gid.x] = vec4<f32>(pos[node].xyz, radius[node]);
 }
 
@@ -133,8 +117,8 @@ fn leaves(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (gid.x >= level.count) {
     return;
   }
-  let start = slots().x + gid.x * LEAF;
-  let end = min(start + LEAF, slots().y);
+  let start = gid.x * LEAF;
+  let end = min(start + LEAF, P.n);
   let origin = sorted[start].xyz;
   var box = Box(sorted[start], sorted[start]);
   var sums = Sums();
@@ -184,10 +168,6 @@ fn treeForces(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
   let i = order[slot];
-  if (i >= movable()) {
-    markBroken();
-    return;
-  }
   let p = sorted[slot].xyz;
   let ri = sorted[slot].w;
   let limits = select(OPENING_2D, OPENING_3D, P.dims == 3u);
@@ -195,28 +175,13 @@ fn treeForces(@builtin(global_invocation_id) gid: vec3<u32>) {
   let maxSq = P.distanceMax * P.distanceMax;
   var acc = vec3<f32>(0.0, 0.0, 0.0);
 
-  let top = min(levels.top, 15u);
-  let root = levels.table[top].x;
-  let most = root + 1u - levels.table[0].x;
-  let across = p - cells[root].xyz;
-  if (!finite(dot(across, across) + cells[root].w)) {
-    markUseless();
-    return;
-  }
-
-  var depth = top;
+  var depth = levels.top;
   var at = 0u;
-  var visited = 0u;
   loop {
     let row = levels.table[depth];
     if (at >= row.y) {
       break;
     }
-    if (visited >= most) {
-      markBroken();
-      return;
-    }
-    visited = visited + 1u;
     let cell = cells[row.x + at];
     let m = mass[row.x + at];
     let d = p - cell.xyz;
@@ -227,7 +192,7 @@ fn treeForces(@builtin(global_invocation_id) gid: vec3<u32>) {
       let radii = unpack2x16float(m.radii);
       let opening = select(limits.x, limits.y, abs(l - P.distanceMax) < cell.w);
       if (depth > 0u && cell.w < 1e-3 && l2 < 1e-6) {
-        let others = m.count - select(0.0, 1.0, (slot - slots().x) >> (LEAF_BITS + 2u * depth) == at);
+        let others = m.count - select(0.0, 1.0, slot >> (LEAF_BITS + 2u * depth) == at);
         acc = acc + scatter(i) * filled(others) * ((ri + radii.x) * P.collideStrength - charge);
       } else if (l2 >= 1e-6 && cell.w < opening * l) {
         acc = acc - d * (charge * m.count * cellPull(l, m.spread / f32(P.dims)));
@@ -237,8 +202,8 @@ fn treeForces(@builtin(global_invocation_id) gid: vec3<u32>) {
         at = at * 4u;
         continue;
       } else {
-        let start = slots().x + at * LEAF;
-        let end = min(start + LEAF, slots().y);
+        let start = at * LEAF;
+        let end = min(start + LEAF, P.n);
         for (var k = start; k < end; k = k + 1u) {
           if (k == slot) {
             continue;
@@ -263,31 +228,18 @@ fn treeForces(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     at = at + 1u;
-    while ((at & 3u) == 0u && depth < top) {
+    while ((at & 3u) == 0u && depth < levels.top) {
       at = at >> 2u;
       depth = depth + 1u;
     }
   }
 
-  if (SOME_FIXED && levels.more == 1u) {
-    vel[i] = vec4<f32>(vel[i].xyz + acc, 0.0);
-    return;
-  }
-
   let first = adjOffset[i];
   let last = adjOffset[i + 1u];
-  if (first > last || last > arrayLength(&adjTarget)) {
-    markBroken();
-    return;
-  }
   var pull = vec3<f32>(0.0, 0.0, 0.0);
   var stiffness = 0.0;
   for (var k = first; k < last; k = k + 1u) {
     let other = adjTarget[k];
-    if (other >= P.n) {
-      markBroken();
-      return;
-    }
     let degree = f32(adjOffset[other + 1u] - adjOffset[other]);
     let share = degree / (degree + f32(last - first));
     let d = pos[other].xyz - p;

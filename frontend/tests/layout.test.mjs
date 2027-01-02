@@ -140,12 +140,6 @@ function rejected({ failure, kept, next, nextLimited }) {
   assert.deepEqual({ kept, next, nextLimited }, { kept: true, next: null, nextLimited: false })
 }
 
-/** Asserts that a run failed for a value out of bounds, kept the good positions and did not spoil the next load. */
-function outOfBounds({ failure, kept, next }) {
-  assert.match(String(failure), /out of bounds/)
-  assert.deepEqual({ kept, next }, { kept: true, next: null })
-}
-
 /** Asserts that springs match the reference without a limit on them. */
 function sameSprings(found) {
   sameForces(found)
@@ -160,84 +154,7 @@ function handedOver({ failure, steps, kept, finite }, mostSteps, builds) {
   assert.equal(steps.filter((step) => step.built).length, builds)
 }
 
-/** Asserts that known nodes kept every bit of their places, and that the new ones moved and ended near a neighbour. */
-function stayed({ moved, near, stirred, ...rest }, { exact = false, spoiled = false }) {
-  const { kept, finite, limited, tree } = rest
-  assert.deepEqual({ moved, kept, finite, limited, tree }, { moved: 0, kept: true, finite: true, limited: spoiled, tree: !exact })
-  within('near', near, 0.1, NEAR_LIMIT)
-  within('stirred', stirred, 0.01, 200)
-}
-
-/** Asserts that only free nodes got a force, and the one of all pairs. */
-function closeForcesAmongFixed(found, { exact, p99 = P99_TOLERANCE }) {
-  assert.equal(found.moved, 0)
-  within('rms', found.rms, 0, exact ? 0.001 : RMS_TOLERANCE)
-  within('p99', found.p99, 0, p99)
-}
-
-/** Asserts that the worker put new nodes near their neighbours, never sent a known one elsewhere and left no buffers. */
-function foundRoom({ live, length, moved, near, finite, runs }, { nodes, added }) {
-  assert.deepEqual({ live, length, moved, finite, runs }, { live: 0, length: (nodes + added) * 3, moved: 0, finite: true, runs: [7] })
-  within('near', near, 0.1, NEAR_LIMIT)
-}
-
 const CASES = {
-  'known nodes stay to the bit while the card settles new ones': ['anchored', { known: 9000, added: 1000 }, stayed],
-  'known nodes stay to the bit with the exact method': ['anchored', { known: 400, added: 100, exact: true }, stayed],
-  'known nodes stay after useless positions': ['anchored', { known: 9000, added: 1000, spoiled: true }, stayed],
-  'known nodes stay after useless positions with the exact method': [
-    'anchored', { known: 400, added: 100, exact: true, spoiled: true }, stayed,
-  ],
-  'one new node finds room': ['anchored', { known: 5000, added: 1 }, stayed],
-  'more new nodes than known ones find room': ['anchored', { known: 1500, added: 1501 }, stayed],
-  'new nodes get the forces of all pairs': [
-    'anchoredForces', { nodes: 60000, every: 5, clustered: true, reach: 60 }, closeForcesAmongFixed,
-  ],
-  'new nodes get the forces of all pairs when the work is split anywhere': [
-    'anchoredForces', { nodes: 9000, every: 3, clustered: false, firstStep: 1000 }, closeForcesAmongFixed,
-  ],
-  'new nodes get the forces of all pairs with the exact method': [
-    'anchoredForces', { nodes: 9000, every: 3, clustered: true, exact: true, firstStep: 1000 }, closeForcesAmongFixed,
-  ],
-  'a new node in a crowd goes no further than a link in one tick': [
-    'crowded', { nodes: 2000 }, ({ away }) => within('away', away, 39.9, 40.1),
-  ],
-  'a new node in a crowd goes no further than a link in one tick with the exact method': [
-    'crowded', { nodes: 2000, exact: true }, ({ away }) => within('away', away, 39.9, 40.1),
-  ],
-  'a graph without known nodes costs the card what it did': [
-    'passes', { nodes: 20000 }, ({ groups, made, timing }) => {
-      const build = [79, 40, 10, 3, 1, 1, 1, 1]
-      assert.deepEqual(groups, [...build, 313, 79, ...build, 313, 79])
-      assert.equal(made - timing, 15)
-    },
-  ],
-  'a graph without known nodes costs the card what it did with the exact method': [
-    'passes', { nodes: 9000, exact: true }, ({ groups, made, timing }) => {
-      assert.deepEqual(groups, [36, 36, 36, 36])
-      assert.equal(made - timing, 8)
-    },
-  ],
-  'the worker settles new nodes on the card': [
-    'work', { nodes: 400, added: 301 }, (found, options) => {
-      foundRoom(found, options)
-      assert.equal(found.results, 24)
-      assert.ok(found.made > 0)
-    },
-  ],
-  'the worker settles a few new nodes without the card': [
-    'work', { nodes: 400, added: 300 }, (found, options) => {
-      foundRoom(found, options)
-      assert.equal(found.made, 0)
-    },
-  ],
-  'the worker keeps known nodes in place when the card returns useless results': [
-    'work', { nodes: 400, added: 301, goodResults: 3 }, (found, options) => {
-      foundRoom(found, options)
-      assert.ok(found.made > 0)
-      within('share of the way from the start', found.fromGood / found.fromStart, 0, 0.5)
-    },
-  ],
   'known nodes stay when others are added, also in a later page': [
     'steady', { nodes: 3000, added: 30, dimensions: 2 }, ({ settled, here, later, stay, finite }) => {
       within('settled', settled, 10, 100_000)
@@ -344,26 +261,8 @@ const CASES = {
   'the widest graph that is accepted stays finite': [
     'widest', { nodes: 20000 }, ({ extent }) => within('extent', extent, 1e11, 1e13),
   ],
-  'one spoiled node stops the walk of every node': [
-    'spoil', { nodes: 20000, spoiled: true }, ({ movers, marks }) => {
-      assert.deepEqual({ movers, marks }, { movers: 0, marks: [0, 1] })
-    },
-  ],
-  'a sound graph leaves no marks': [
-    'spoil', { nodes: 20000 }, ({ movers, marks }) => {
-      assert.deepEqual(marks, [0, 0])
-      within('movers', movers, 19_000, 19_999)
-    },
-  ],
-  'a wrong place in the order ends the run': ['corrupt', { nodes: 9000, what: 'order' }, outOfBounds],
-  'a wrong link offset ends the run': ['corrupt', { nodes: 9000, what: 'offset' }, outOfBounds],
-  'a wrong link target ends the run': ['corrupt', { nodes: 9000, what: 'target' }, outOfBounds],
-  'a walk longer than the tree ends the run': ['corrupt', { nodes: 9000, what: 'levels' }, outOfBounds],
-  'a wrong link offset ends the run with the exact method': [
-    'corrupt', { nodes: 3000, what: 'offset', exact: true }, outOfBounds,
-  ],
-  'a wrong link target ends the run with the exact method': [
-    'corrupt', { nodes: 3000, what: 'target', exact: true }, outOfBounds,
+  'one spoiled node leaves the others their forces': [
+    'spoil', { nodes: 20000 }, ({ share }) => within('share', share, 0.95, 1.05),
   ],
   'a graph beyond the binding limit is refused': [
     'outgrow', { nodes: 20000, limits: { maxStorageBufferBindingSize: 300_000 } }, ({ failure, live }) => {
@@ -475,6 +374,23 @@ const CASES = {
   'a slow step over the whole graph shrinks the next': [
     'resize', { nodes: 5000, stepNodes: 16384, times: [40] }, (found) => assert.equal(found.stepNodes, 512),
   ],
+  'the worker settles new nodes among known ones without the card': [
+    'work', { nodes: 2000, added: 400 }, ({ made, moved, near, length, finite, runs }) => {
+      assert.deepEqual({ made, moved, length, finite, runs }, { made: 0, moved: 0, length: 7200, finite: true, runs: [7] })
+      within('near', near, 0.1, NEAR_LIMIT)
+    },
+  ],
+  'the worker shows new nodes in a large graph only now and then': [
+    'work', { nodes: 40_000, added: 4000 }, ({ made, moved, results, took }) => {
+      assert.deepEqual({ made, moved }, { made: 0, moved: 0 })
+      within('results', results, 2, 2 + took / 440)
+    },
+  ],
+  'the worker leaves the card alone when every node is known': [
+    'work', { nodes: 2000, added: 0 }, ({ made, moved, runs }) => {
+      assert.deepEqual({ made, moved, runs }, { made: 0, moved: 0, runs: [7] })
+    },
+  ],
   'the worker frees the card when it has finished': ['work', { nodes: 1000 }, finished],
   'the worker frees the card when it is stopped': ['work', { nodes: 1000, stop: true }, finished],
   'the worker sends a single node straight back': [
@@ -502,15 +418,8 @@ const CASES = {
 }
 
 const IN_3D = {
-  'known nodes stay to the bit while the card settles new ones': {},
-  'known nodes stay to the bit with the exact method': {},
-  'known nodes stay after useless positions': {},
-  'one new node finds room': {},
-  'new nodes get the forces of all pairs': { p99: 0.08 },
-  'new nodes get the forces of all pairs with the exact method': {},
-  'the worker settles new nodes on the card': {},
-  'the worker keeps known nodes in place when the card returns useless results': {},
   'known nodes stay when others are added, also in a later page': {},
+  'the worker settles new nodes among known ones without the card': {},
   'the exact method agrees with the reference': { nodes: 20000 },
   'the exact method may split its work anywhere': {},
   '60,000 spread nodes get the forces of all pairs': {},
@@ -525,9 +434,7 @@ const IN_3D = {
   'a node on top of a group for all that counts stays finite': {},
   'a node almost on top of a group stays near without repulsion': {},
   'the widest graph that is accepted stays finite': {},
-  'one spoiled node stops the walk of every node': {},
-  'a wrong link target ends the run': {},
-  'a walk longer than the tree ends the run': {},
+  'one spoiled node leaves the others their forces': {},
   'a graph with more links than its springs can bear settles': {},
   'a graph with more links than its springs can bear settles with the exact method': {},
   'a node alone in its cell does not push itself': {},

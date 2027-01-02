@@ -1,10 +1,9 @@
 import shader from './forces.wgsl?raw'
 import treeShader from './tree.wgsl?raw'
 import { StepClock } from './clock'
-import { freeFirst } from './renumber'
 import { createTreePipelines, Tree, type TreePipelines } from './tree'
 
-/** Layout inputs: packed xyz positions, one radius per node, two node indices per link, and a mark for each node that must not move, if any. */
+/** Layout inputs: packed xyz positions, one radius per node, and two node indices per link. */
 export interface GpuLayoutInput {
   positions: Float32Array
   radii: Float32Array
@@ -16,7 +15,6 @@ export interface GpuLayoutInput {
   linkStrength: number
   centre: number
   distanceMax: number
-  fixed?: Uint8Array
 }
 
 const WORKGROUP = 256
@@ -40,62 +38,21 @@ const EXACT_LIMIT = 15_000
 const LARGEST_INPUT = 1e12
 const LARGEST_RADIUS = 65_504
 
-/** The passes for one kind of graph: with fixed nodes, or without. */
-interface Pipelines {
-  forces: GPUComputePipeline
-  integrate: GPUComputePipeline
-  bindGroupLayout: GPUBindGroupLayout
-  tree: TreePipelines
-}
-
-/** Compiles the passes for graphs with or without fixed nodes, with one bind group layout for those that share a bind group. */
-async function createPipelines(
-  device: GPUDevice,
-  module: GPUShaderModule,
-  someFixed: boolean,
-): Promise<Pipelines> {
-  const visibility = GPUShaderStage.COMPUTE
-  const bindGroupLayout = device.createBindGroupLayout({
-    entries: [
-      { binding: 0, visibility, buffer: { type: 'storage' } },
-      { binding: 1, visibility, buffer: { type: 'storage' } },
-      { binding: 2, visibility, buffer: { type: 'read-only-storage' } },
-      { binding: 3, visibility, buffer: { type: 'read-only-storage' } },
-      { binding: 4, visibility, buffer: { type: 'read-only-storage' } },
-      { binding: 5, visibility, buffer: { type: 'read-only-storage' } },
-      { binding: 6, visibility, buffer: { type: 'uniform' } },
-    ],
-  })
-  const layout = device.createPipelineLayout({ bindGroupLayouts: [bindGroupLayout] })
-  const constants: Record<string, number> = someFixed ? { SOME_FIXED: 1 } : {}
-  const pipelineOf = (entryPoint: string) =>
-    device.createComputePipelineAsync({ layout, compute: { module, entryPoint, constants } })
-  const [forces, integrate, tree] = await Promise.all([
-    pipelineOf('forces'),
-    pipelineOf('integrate'),
-    createTreePipelines(device, module, constants),
-  ])
-  return { forces, integrate, bindGroupLayout, tree }
-}
-
 /** The force settle on the GPU, split into short steps so that other programs keep the card. */
 export class GpuLayout {
   private constructor(
     private readonly device: GPUDevice,
-    private readonly module: GPUShaderModule,
-    private readonly allFree: Pipelines,
-  ) {
-    this.pipelines = allFree
-  }
+    private readonly pipelines: {
+      forces: GPUComputePipeline
+      integrate: GPUComputePipeline
+      bindGroupLayout: GPUBindGroupLayout
+    },
+    private readonly treePipelines: TreePipelines,
+  ) {}
 
-  private pipelines: Pipelines
-  private someFixed: Pipelines | null = null
   exactLimit = EXACT_LIMIT
   longestStep = 0
   private n = 0
-  private free = 0
-  private whole: { positions: Float32Array; ids: Uint32Array } | null = null
-  private maxSpeed = 0
   private epoch = 0
   private clock: StepClock | null = null
   private stepNodes = FIRST_TREE_NODES
@@ -139,14 +96,34 @@ export class GpuLayout {
     }
   }
 
-  /** Compiles the passes for graphs without fixed nodes. */
+  /** Compiles the passes, with one bind group layout for those that share a bind group. */
   private static async compile(device: GPUDevice): Promise<GpuLayout> {
     const module = device.createShaderModule({ code: shader + treeShader })
     const info = await module.getCompilationInfo()
     const error = info.messages.find((m) => m.type === 'error')
     if (error) throw new Error(`gpu layout: line ${error.lineNum}: ${error.message}`)
 
-    const self = new GpuLayout(device, module, await createPipelines(device, module, false))
+    const visibility = GPUShaderStage.COMPUTE
+    const bindGroupLayout = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility, buffer: { type: 'storage' } },
+        { binding: 1, visibility, buffer: { type: 'storage' } },
+        { binding: 2, visibility, buffer: { type: 'read-only-storage' } },
+        { binding: 3, visibility, buffer: { type: 'read-only-storage' } },
+        { binding: 4, visibility, buffer: { type: 'read-only-storage' } },
+        { binding: 5, visibility, buffer: { type: 'read-only-storage' } },
+        { binding: 6, visibility, buffer: { type: 'uniform' } },
+      ],
+    })
+    const layout = device.createPipelineLayout({ bindGroupLayouts: [bindGroupLayout] })
+    const pipelineOf = (entryPoint: string) =>
+      device.createComputePipelineAsync({ layout, compute: { module, entryPoint } })
+    const [forces, integrate, treePipelines] = await Promise.all([
+      pipelineOf('forces'),
+      pipelineOf('integrate'),
+      createTreePipelines(device, module),
+    ])
+    const self = new GpuLayout(device, { forces, integrate, bindGroupLayout }, treePipelines)
     device.onuncapturederror = (e) => {
       self.failure ??= (e as GPUUncapturedErrorEvent).error.message
     }
@@ -156,29 +133,13 @@ export class GpuLayout {
     return self
   }
 
-  /** Compiles the passes for graphs with fixed nodes, which have to be there before such a graph is loaded. */
-  async allowFixed(): Promise<void> {
-    this.someFixed ??= await createPipelines(this.device, this.module, true)
-  }
-
   get available(): boolean {
     return !this.lost
   }
 
   /** The last usable positions with the alpha of their last tick, which is null for the loaded ones; empty when nothing is loaded. */
   get lastGood(): { positions: Float32Array; alpha: number | null } {
-    return { positions: this.whole ? this.result() : this.latest, alpha: this.latestAlpha }
-  }
-
-  /** Returns a copy of the last usable positions of all nodes, in the order they were given. */
-  private result(): Float32Array {
-    const { whole, latest, free } = this
-    if (!whole) return latest.slice()
-    const positions = whole.positions.slice()
-    for (let k = 0; k < free; k++) {
-      for (let axis = 0; axis < 3; axis++) positions[whole.ids[k] * 3 + axis] = latest[k * 3 + axis]
-    }
-    return positions
+    return { positions: this.latest, alpha: this.latestAlpha }
   }
 
   /** Replaces the loaded graph and resets velocities, or throws when the GPU cannot lay it out. */
@@ -208,20 +169,11 @@ export class GpuLayout {
     }
   }
 
-  /** Creates the buffers and bind groups of one graph, with its free nodes before the fixed ones. */
-  private upload(given: GpuLayoutInput): void {
+  /** Creates the buffers and bind groups of one graph. */
+  private upload(input: GpuLayoutInput): void {
     const { device } = this
-    const n = given.positions.length / 3
-    const pipelines = given.fixed ? this.someFixed : this.allFree
-    if (!pipelines) throw new Error('gpu layout: fixed nodes before allowFixed')
-    this.pipelines = pipelines
-    const sorted = given.fixed ? freeFirst(given.positions, given.radii, given.links, given.fixed) : null
-    const input = sorted ? { ...given, ...sorted } : given
-    const free = sorted?.free ?? n
+    const n = input.positions.length / 3
     this.n = n
-    this.free = free
-    this.whole = sorted && { positions: given.positions.slice(), ids: sorted.ids }
-    this.maxSpeed = sorted ? input.linkDist : 0
     this.config = input
     this.longestStep = 0
     this.untimed = true
@@ -229,32 +181,32 @@ export class GpuLayout {
     this.slowSlices = 0
     this.slowBuilds = 0
     this.maxStiffness = NO_LIMIT
+    this.latestAlpha = null
     this.reach = furthest(input)
-    if (free === 0) return
+    if (n === 0) return
     if (Math.ceil(n / WORKGROUP) > device.limits.maxComputeWorkgroupsPerDimension) {
       throw new Error(`gpu layout: ${n} nodes are more than one pass can cover`)
     }
     if (device.features.has('timestamp-query')) this.clock = new StepClock(device)
-    this.stepNodes = wholeGroups(FIRST_STEP_PAIRS / free, WORKGROUP)
-    const positions = input.positions.slice()
-    if (input.dimensions === 2) for (let i = 0; i < n; i++) positions[i * 3 + 2] = 0
-    this.latest = sorted ? positions.slice(0, free * 3) : positions
+    this.stepNodes = wholeGroups(FIRST_STEP_PAIRS / n, WORKGROUP)
+    this.latest = input.positions.slice()
+
+    if (input.dimensions === 2) for (let i = 0; i < n; i++) this.latest[i * 3 + 2] = 0
 
     const { offsets, targets, bias } = buildCsr(input.links, n)
 
     const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
-    this.pos = this.reserve((n + 1) * 16, storage | GPUBufferUsage.COPY_SRC)
-    device.queue.writeBuffer(this.pos, 0, pack(positions))
-    this.vel = this.reserve(free * 16, storage)
+    this.pos = this.make(pack(this.latest), storage | GPUBufferUsage.COPY_SRC)
+    this.vel = this.reserve(n * 16, storage)
     const radii = this.make(input.radii, storage)
     const off = this.make(offsets, storage)
     const tgt = this.make(targets, storage)
     const bs = this.make(bias, storage)
     this.params = this.reserve(PARAMS_BYTES, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST)
-    this.staging = this.reserve((free + 1) * 16,GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ)
+    this.staging = this.reserve(n * 16, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ)
 
     this.bindGroup = device.createBindGroup({
-      layout: pipelines.bindGroupLayout,
+      layout: this.pipelines.bindGroupLayout,
       entries: [
         { binding: 0, resource: { buffer: this.pos } },
         { binding: 1, resource: { buffer: this.vel } },
@@ -277,15 +229,14 @@ export class GpuLayout {
         params: this.params,
       }
       const reserve = this.reserve.bind(this)
-      const fixed = positions.subarray(free * 3)
-      this.tree = new Tree(pipelines.tree, n, free, input.dimensions, fixed, graph, reserve)
+      this.tree = new Tree(this.treePipelines, n, input.dimensions, graph, reserve)
     }
   }
 
   /** Runs one tick per alpha and returns the positions, or null when another load replaced it. */
   async run(alphas: number[]): Promise<Float32Array | null> {
     if (!this.config) throw new Error('gpu layout: run before load')
-    if (this.free === 0) return this.result()
+    if (this.n === 0) return new Float32Array(0)
     const epoch = this.epoch
     await this.uploaded
     if (epoch !== this.epoch) return null
@@ -305,30 +256,24 @@ export class GpuLayout {
       if (!(await this.tick(alphas[done], epoch))) return null
       done++
     }
-    return this.result()
+    return this.latest.slice()
   }
 
   /** Puts the last usable positions back on the card, at rest and with limited links, or throws when they were limited already. */
   private retreat(): void {
-    const { device, pos, vel, latest, free } = this
+    const { device, pos, vel, latest, n } = this
     if (!pos || !vel || this.maxStiffness === SAFE_STIFFNESS) {
       throw new Error('gpu layout: the positions have diverged')
     }
     this.maxStiffness = SAFE_STIFFNESS
     device.queue.writeBuffer(pos, 0, pack(latest))
-    device.queue.writeBuffer(pos, this.n * 16, new Float32Array(4))
-    device.queue.writeBuffer(vel, 0, new Float32Array(free * 4))
+    device.queue.writeBuffer(vel, 0, new Float32Array(n * 4))
   }
 
   /** Throws when the device is gone or has refused any of the work. */
   private checkHealth(): void {
     if (this.lost) throw new Error('gpu layout: device lost')
     if (this.failure !== null) throw new Error(`gpu layout: ${this.failure}`)
-  }
-
-  /** The number of nodes that the steps of one tick have to cover. */
-  private get span(): number {
-    return this.tree ? this.free : this.n
   }
 
   /** Runs one tick in short steps and reports whether the load is still current. */
@@ -338,8 +283,8 @@ export class GpuLayout {
       if (!(await this.step(alpha, 0, 0, true, epoch))) return false
       build = false
     }
-    for (let start = 0; start < this.span; ) {
-      const count = Math.min(this.stepNodes, this.span - start)
+    for (let start = 0; start < this.n; ) {
+      const count = Math.min(this.stepNodes, this.n - start)
       if (!(await this.step(alpha, start, count, build, epoch))) return false
       build = false
       start += count
@@ -406,11 +351,9 @@ export class GpuLayout {
         VELOCITY_DECAY,
         COLLIDE_STRENGTH,
         this.maxStiffness,
-        this.maxSpeed,
       ],
       4,
     )
-    new Uint32Array(words)[14] = this.free
     device.queue.writeBuffer(params, 0, words)
 
     const encoder = device.createCommandEncoder()
@@ -421,25 +364,24 @@ export class GpuLayout {
     } else {
       pass.setBindGroup(0, bindGroup)
       pass.setPipeline(this.pipelines.forces)
-      pass.dispatchWorkgroups(Math.ceil(this.free / WORKGROUP))
+      pass.dispatchWorkgroups(Math.ceil(this.n / WORKGROUP))
     }
-    if (start + count >= this.span) {
+    if (start + count >= this.n) {
       pass.setBindGroup(0, bindGroup)
       pass.setPipeline(this.pipelines.integrate)
-      pass.dispatchWorkgroups(Math.ceil(this.free / WORKGROUP))
+      pass.dispatchWorkgroups(Math.ceil(this.n / WORKGROUP))
     }
     pass.end()
     clock?.encodeCopy(encoder)
     device.queue.submit([encoder.finish()])
   }
 
-  /** Saves the positions on the GPU with their alpha and reports whether they were usable, or null for a replaced load; throws when the card left its bounds. */
+  /** Saves the positions on the GPU with the alpha that led to them and reports whether they were usable, or null for a replaced load. */
   private async readBack(alpha: number, epoch: number): Promise<boolean | null> {
-    const { device, pos, staging, free, latest } = this
+    const { device, pos, staging, n, latest } = this
     if (!pos || !staging) return null
     const copy = device.createCommandEncoder()
-    copy.copyBufferToBuffer(pos, 0, staging, 0, free * 16)
-    copy.copyBufferToBuffer(pos, this.n * 16, staging, free * 16, 16)
+    copy.copyBufferToBuffer(pos, 0, staging, 0, n * 16)
     device.queue.submit([copy.finish()])
     try {
       await staging.mapAsync(GPUMapMode.READ)
@@ -450,12 +392,10 @@ export class GpuLayout {
     if (epoch !== this.epoch) return null
     this.checkHealth()
     const packed = new Float32Array(staging.getMappedRange())
-    const [broken, useless] = packed.subarray(free * 4)
-    if (broken !== 0) throw new Error('gpu layout: the card read a value that is out of bounds')
-    const usable = useless === 0 && allWithin(packed, this.reach)
+    const usable = allWithin(packed, this.reach)
     if (usable) {
       this.latestAlpha = alpha
-      for (let i = 0; i < free; i++) {
+      for (let i = 0; i < n; i++) {
         latest[i * 3] = packed[i * 4]
         latest[i * 3 + 1] = packed[i * 4 + 1]
         latest[i * 3 + 2] = packed[i * 4 + 2]
@@ -480,10 +420,7 @@ export class GpuLayout {
     this.staging = null
     this.config = null
     this.latest = new Float32Array(0)
-    this.latestAlpha = null
-    this.whole = null
     this.n = 0
-    this.free = 0
   }
 
   destroy(): void {

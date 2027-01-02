@@ -127,7 +127,8 @@ function withGroup({ nodes, links }) {
 }
 
 for (const dimensions of [2, 3]) {
-  test(`what the user sees stays when nodes are added in ${dimensions}D`, async () => {
+  test(`what the user sees stays when nodes are added, without a graphics card, in ${dimensions}D`, async () => {
+    assert.equal(globalThis.navigator?.gpu, undefined)
     const before = await settle(await load('before', dimensions, `add${dimensions}`))
     const graph = await load('after', dimensions, `add${dimensions}`)
     const now = await settle(graph)

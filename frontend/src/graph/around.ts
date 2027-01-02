@@ -33,11 +33,6 @@ function marked(fixed: Uint8Array, mark: 0 | 1): number[] {
   return out
 }
 
-/** Returns how many nodes are free to move. */
-export function countFree(fixed: Uint8Array): number {
-  return fixed.reduce((sum, mark) => sum + 1 - mark, 0)
-}
-
 /** Returns the nodes linked to each free node, leaving out links to itself. */
 function neighboursOf(fixed: Uint8Array, links: Int32Array): number[][] {
   const out: number[][] = new Array(fixed.length)
@@ -144,6 +139,7 @@ export function* settleAround(
   alphas: number[],
 ): Generator<void> {
   const free = marked(fixed, 0)
+  if (free.length === 0) return
   const neighbours = neighboursOf(fixed, links)
 
   const { charge, linkDist, linkStrength, reach } = forces
