@@ -140,6 +140,12 @@ function rejected({ failure, kept, next, nextLimited }) {
   assert.deepEqual({ kept, next, nextLimited }, { kept: true, next: null, nextLimited: false })
 }
 
+/** Asserts that a run failed for a value out of bounds, kept the good positions and did not spoil the next load. */
+function outOfBounds({ failure, kept, next }) {
+  assert.match(String(failure), /out of bounds/)
+  assert.deepEqual({ kept, next }, { kept: true, next: null })
+}
+
 /** Asserts that springs match the reference without a limit on them. */
 function sameSprings(found) {
   sameForces(found)
@@ -338,8 +344,26 @@ const CASES = {
   'the widest graph that is accepted stays finite': [
     'widest', { nodes: 20000 }, ({ extent }) => within('extent', extent, 1e11, 1e13),
   ],
-  'one spoiled node leaves the others their forces': [
-    'spoil', { nodes: 20000 }, ({ share }) => within('share', share, 0.95, 1.05),
+  'one spoiled node stops the walk of every node': [
+    'spoil', { nodes: 20000, spoiled: true }, ({ movers, marks }) => {
+      assert.deepEqual({ movers, marks }, { movers: 0, marks: [0, 1] })
+    },
+  ],
+  'a sound graph leaves no marks': [
+    'spoil', { nodes: 20000 }, ({ movers, marks }) => {
+      assert.deepEqual(marks, [0, 0])
+      within('movers', movers, 19_000, 19_999)
+    },
+  ],
+  'a wrong place in the order ends the run': ['corrupt', { nodes: 9000, what: 'order' }, outOfBounds],
+  'a wrong link offset ends the run': ['corrupt', { nodes: 9000, what: 'offset' }, outOfBounds],
+  'a wrong link target ends the run': ['corrupt', { nodes: 9000, what: 'target' }, outOfBounds],
+  'a walk longer than the tree ends the run': ['corrupt', { nodes: 9000, what: 'levels' }, outOfBounds],
+  'a wrong link offset ends the run with the exact method': [
+    'corrupt', { nodes: 3000, what: 'offset', exact: true }, outOfBounds,
+  ],
+  'a wrong link target ends the run with the exact method': [
+    'corrupt', { nodes: 3000, what: 'target', exact: true }, outOfBounds,
   ],
   'a graph beyond the binding limit is refused': [
     'outgrow', { nodes: 20000, limits: { maxStorageBufferBindingSize: 300_000 } }, ({ failure, live }) => {
@@ -501,7 +525,9 @@ const IN_3D = {
   'a node on top of a group for all that counts stays finite': {},
   'a node almost on top of a group stays near without repulsion': {},
   'the widest graph that is accepted stays finite': {},
-  'one spoiled node leaves the others their forces': {},
+  'one spoiled node stops the walk of every node': {},
+  'a wrong link target ends the run': {},
+  'a walk longer than the tree ends the run': {},
   'a graph with more links than its springs can bear settles': {},
   'a graph with more links than its springs can bear settles with the exact method': {},
   'a node alone in its cell does not push itself': {},

@@ -39,6 +39,21 @@ fn movable() -> u32 {
   return P.n;
 }
 
+// Marks the whole result as broken, in the spare place after the last node, because a value was out of bounds.
+fn markBroken() {
+  pos[P.n].x = 1.0;
+}
+
+// Marks the whole result as useless because positions are no longer finite.
+fn markUseless() {
+  pos[P.n].y = 1.0;
+}
+
+// Whether a number is neither infinite nor NaN, by its bits.
+fn finite(value: f32) -> bool {
+  return (bitcast<u32>(value) & 0x7f800000u) != 0x7f800000u;
+}
+
 // Share of its links' pull that a node takes: all of it, unless their summed strength is above the limit.
 fn eased(stiffness: f32) -> f32 {
   return select(1.0, P.maxStiffness / stiffness, stiffness > P.maxStiffness);
@@ -63,17 +78,18 @@ fn forces(
   var acc = vec3<f32>(0.0, 0.0, 0.0);
 
   let maxSq = P.distanceMax * P.distanceMax;
+  let stop = min(P.end, P.n);
 
-  for (var tile = P.start; tile < P.end; tile = tile + TILE) {
+  for (var tile = P.start; tile < stop; tile = tile + TILE) {
     let j = tile + lid.x;
-    if (j < P.end) {
+    if (j < stop) {
       tilePos[lid.x] = pos[j];
       tileRad[lid.x] = radius[j];
     }
     workgroupBarrier();
 
     if (i < n) {
-      let count = min(TILE, P.end - tile);
+      let count = min(TILE, stop - tile);
       for (var k: u32 = 0u; k < count; k = k + 1u) {
         let jj = tile + k;
         if (jj == i) {
@@ -113,10 +129,19 @@ fn forces(
 
   let start = adjOffset[i];
   let end = adjOffset[i + 1u];
+  if (start > end || end > arrayLength(&adjTarget)) {
+    markBroken();
+    return;
+  }
   var pull = vec3<f32>(0.0, 0.0, 0.0);
   var stiffness = 0.0;
   for (var k: u32 = start; k < end; k = k + 1u) {
-    var d = pos[adjTarget[k]].xyz - p;
+    let other = adjTarget[k];
+    if (other >= P.n) {
+      markBroken();
+      return;
+    }
+    var d = pos[other].xyz - p;
     if (flat) {
       d.z = 0.0;
     }

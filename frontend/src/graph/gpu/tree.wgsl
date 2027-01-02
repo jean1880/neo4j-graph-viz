@@ -120,6 +120,10 @@ fn gather(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
   let node = order[gid.x];
+  if (node >= P.n) {
+    markBroken();
+    return;
+  }
   sorted[gid.x] = vec4<f32>(pos[node].xyz, radius[node]);
 }
 
@@ -180,6 +184,10 @@ fn treeForces(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
   let i = order[slot];
+  if (i >= movable()) {
+    markBroken();
+    return;
+  }
   let p = sorted[slot].xyz;
   let ri = sorted[slot].w;
   let limits = select(OPENING_2D, OPENING_3D, P.dims == 3u);
@@ -187,13 +195,28 @@ fn treeForces(@builtin(global_invocation_id) gid: vec3<u32>) {
   let maxSq = P.distanceMax * P.distanceMax;
   var acc = vec3<f32>(0.0, 0.0, 0.0);
 
-  var depth = levels.top;
+  let top = min(levels.top, 15u);
+  let root = levels.table[top].x;
+  let most = root + 1u - levels.table[0].x;
+  let across = p - cells[root].xyz;
+  if (!finite(dot(across, across) + cells[root].w)) {
+    markUseless();
+    return;
+  }
+
+  var depth = top;
   var at = 0u;
+  var visited = 0u;
   loop {
     let row = levels.table[depth];
     if (at >= row.y) {
       break;
     }
+    if (visited >= most) {
+      markBroken();
+      return;
+    }
+    visited = visited + 1u;
     let cell = cells[row.x + at];
     let m = mass[row.x + at];
     let d = p - cell.xyz;
@@ -240,7 +263,7 @@ fn treeForces(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     at = at + 1u;
-    while ((at & 3u) == 0u && depth < levels.top) {
+    while ((at & 3u) == 0u && depth < top) {
       at = at >> 2u;
       depth = depth + 1u;
     }
@@ -253,10 +276,18 @@ fn treeForces(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let first = adjOffset[i];
   let last = adjOffset[i + 1u];
+  if (first > last || last > arrayLength(&adjTarget)) {
+    markBroken();
+    return;
+  }
   var pull = vec3<f32>(0.0, 0.0, 0.0);
   var stiffness = 0.0;
   for (var k = first; k < last; k = k + 1u) {
     let other = adjTarget[k];
+    if (other >= P.n) {
+      markBroken();
+      return;
+    }
     let degree = f32(adjOffset[other + 1u] - adjOffset[other]);
     let share = degree / (degree + f32(last - first));
     let d = pos[other].xyz - p;

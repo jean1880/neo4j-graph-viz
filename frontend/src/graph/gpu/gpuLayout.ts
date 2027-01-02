@@ -243,14 +243,15 @@ export class GpuLayout {
     const { offsets, targets, bias } = buildCsr(input.links, n)
 
     const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
-    this.pos = this.make(pack(positions), storage | GPUBufferUsage.COPY_SRC)
+    this.pos = this.reserve((n + 1) * 16, storage | GPUBufferUsage.COPY_SRC)
+    device.queue.writeBuffer(this.pos, 0, pack(positions))
     this.vel = this.reserve(free * 16, storage)
     const radii = this.make(input.radii, storage)
     const off = this.make(offsets, storage)
     const tgt = this.make(targets, storage)
     const bs = this.make(bias, storage)
     this.params = this.reserve(PARAMS_BYTES, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST)
-    this.staging = this.reserve(free * 16, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ)
+    this.staging = this.reserve((free + 1) * 16,GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ)
 
     this.bindGroup = device.createBindGroup({
       layout: pipelines.bindGroupLayout,
@@ -315,6 +316,7 @@ export class GpuLayout {
     }
     this.maxStiffness = SAFE_STIFFNESS
     device.queue.writeBuffer(pos, 0, pack(latest))
+    device.queue.writeBuffer(pos, this.n * 16, new Float32Array(4))
     device.queue.writeBuffer(vel, 0, new Float32Array(free * 4))
   }
 
@@ -431,12 +433,13 @@ export class GpuLayout {
     device.queue.submit([encoder.finish()])
   }
 
-  /** Saves the positions on the GPU with the alpha that led to them and reports whether they were usable, or null for a replaced load. */
+  /** Saves the positions on the GPU with their alpha and reports whether they were usable, or null for a replaced load; throws when the card left its bounds. */
   private async readBack(alpha: number, epoch: number): Promise<boolean | null> {
     const { device, pos, staging, free, latest } = this
     if (!pos || !staging) return null
     const copy = device.createCommandEncoder()
     copy.copyBufferToBuffer(pos, 0, staging, 0, free * 16)
+    copy.copyBufferToBuffer(pos, this.n * 16, staging, free * 16, 16)
     device.queue.submit([copy.finish()])
     try {
       await staging.mapAsync(GPUMapMode.READ)
@@ -447,7 +450,9 @@ export class GpuLayout {
     if (epoch !== this.epoch) return null
     this.checkHealth()
     const packed = new Float32Array(staging.getMappedRange())
-    const usable = allWithin(packed, this.reach)
+    const [broken, useless] = packed.subarray(free * 4)
+    if (broken !== 0) throw new Error('gpu layout: the card read a value that is out of bounds')
+    const usable = useless === 0 && allWithin(packed, this.reach)
     if (usable) {
       this.latestAlpha = alpha
       for (let i = 0; i < free; i++) {

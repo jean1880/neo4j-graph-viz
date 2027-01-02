@@ -505,24 +505,47 @@ async function copyPositions({ device, pos }) {
   return copied
 }
 
-/** Spoils one node on the card and returns how much the others still move, as a share of a clean run. */
-async function spoil(gpu, { nodes, dimensions }) {
-  const moves = []
-  for (const spoiled of [false, true]) {
-    const graph = withoutLinks(nodes, dimensions)
-    gpu.exactLimit = 0
-    gpu.load(graph)
-    if (spoiled) gpu.device.queue.writeBuffer(gpu.pos, 0, new Float32Array([NaN, NaN, NaN, 0]))
-    gpu.tree.reorder(gpu.latest)
-    await gpu.tick(ALPHA, gpu.epoch)
-    const moved = await copyPositions(gpu)
-    let sum = 0
-    for (let k = 4; k < moved.length; k++) {
-      if (k % 4 < 3) sum += Math.abs(moved[k] - graph.positions[Math.floor(k / 4) * 3 + (k % 4)])
-    }
-    moves.push(sum)
+/** Spoils one node on the card, or none, and returns how many others move in one tick and the marks left after the last node. */
+async function spoil(gpu, { nodes, spoiled, dimensions }) {
+  const graph = withoutLinks(nodes, dimensions)
+  gpu.exactLimit = 0
+  gpu.load(graph)
+  if (spoiled) gpu.device.queue.writeBuffer(gpu.pos, 0, new Float32Array([NaN, NaN, NaN, 0]))
+  gpu.tree.reorder(gpu.latest)
+  await gpu.tick(ALPHA, gpu.epoch)
+  const copied = await copyPositions(gpu)
+  let movers = 0
+  for (let i = 1; i < nodes; i++) {
+    if ([0, 1, 2].some((axis) => copied[i * 4 + axis] !== graph.positions[i * 3 + axis])) movers++
   }
-  return { share: moves[1] / moves[0] }
+  return { movers, marks: [...copied.subarray(nodes * 4, nodes * 4 + 2)] }
+}
+
+/** Writes one wrong number into what the shaders look places up in and returns how the run ends and what is kept. */
+async function corrupt(gpu, { nodes, what, exact, dimensions }) {
+  const graph = makeGraph(nodes, false, dimensions)
+  gpu.exactLimit = exact ? Infinity : 0
+  gpu.load(graph)
+  const good = await gpu.run([ALPHA])
+  const write = (buffer, word, value) =>
+    gpu.device.queue.writeBuffer(buffer, word * 4, new Uint32Array([value]))
+  const wrong = {
+    order: () => write(gpu.tree.orderBuffer, 5, nodes),
+    offset: () => write(gpu.owned[3], 5, 0xffffffff),
+    target: () => write(gpu.owned[4], 5, nodes),
+    levels: () => write(gpu.owned.at(-1), 4, table[4 + table[0] * 4]),
+  }
+  const table = gpu.tree?.parts[0].table
+  const { tick } = gpu
+  gpu.tick = function (...args) {
+    wrong[what]()
+    return tick.apply(this, args)
+  }
+  const failure = await failureOf(() => gpu.run([ALPHA]))
+  delete gpu.tick
+  const kept = gpu.lastGood.positions.every((at, k) => at === good[k])
+  gpu.load(graph)
+  return { failure, kept, next: await failureOf(() => gpu.run([ALPHA])) }
 }
 
 /** Counts the buffers a layout creates and does not destroy in a call, and lets one of them fail if asked. */
@@ -801,6 +824,7 @@ const jobs = {
   refuse,
   widest,
   spoil,
+  corrupt,
   outgrow,
   refusedLate,
   free,
