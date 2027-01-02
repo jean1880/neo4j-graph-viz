@@ -27,13 +27,16 @@ import {
   easeInOutCubic,
   fitView,
   lerpView,
+  overviewZoom,
   viewsClose,
   visibleBounds,
   INITIAL_VIEW,
+  type Bounds,
   type ViewState,
 } from "../graph/camera";
 import { buildLabels, type Label } from "../graph/labels";
 import { buildLayers, isNodesLayer, type Ring } from "../graph/layers";
+import { linksAt } from "../graph/share";
 import { createSimulation } from "../graph/simulation";
 import { isDrawn, type DrawState } from "../graph/state";
 import type { GraphNode } from "../types";
@@ -110,6 +113,7 @@ function drawState(): DrawState {
     hidden: hidden.value,
     surviving: searchVisible.value,
     focusId: focusId.value,
+    selectedId: selectedId.value,
     focusNodeIds: focusNodeIds.value,
     term: term.value,
     dimensions: dimensions.value,
@@ -135,6 +139,27 @@ function labels(): Label[] {
     labelsDirty = false;
   }
   return labelCache;
+}
+
+let extent: Bounds | null = null;
+const linkPercent = ref(100);
+
+/** Rewrites the style buffers and measures the graph they show. */
+function applyStyle(buffers: Buffers) {
+  const state = drawState();
+  restyle(buffers, state);
+  extent = visibleBounds(buffers, state);
+  revision.value++;
+  labelsDirty = true;
+}
+
+/** Returns how many links the current zoom draws, and publishes the percentage for the note. */
+function linkCount(buffers: Buffers, canvas: HTMLElement): number {
+  const { drawnLinks, baseLinks } = buffers;
+  const overview = overviewZoom(extent, canvas.clientWidth, canvas.clientHeight);
+  const count = linksAt(drawnLinks, baseLinks, view.value.zoom, overview);
+  linkPercent.value = count === drawnLinks ? 100 : Math.floor((count / drawnLinks) * 100);
+  return count;
 }
 
 // --- render ------------------------------------------------------------------------------------
@@ -285,7 +310,7 @@ function restyleAndRender() {
 
 function paint() {
   frame = 0;
-  if (!deck || !buf) return;
+  if (!deck || !buf || !el.value) return;
   // Ask for the next frame *before* drawing this one, so a camera move keeps its own cadence
   // whether or not anything else is invalidating the scene.
   if (stepTween(performance.now())) render();
@@ -295,9 +320,7 @@ function paint() {
   }
   if (needsStyle) {
     needsStyle = false;
-    restyle(buf, drawState());
-    revision.value++;
-    labelsDirty = true;
+    applyStyle(buf);
   }
   deck.setProps({
     views: deckView.value,
@@ -308,6 +331,7 @@ function paint() {
       buf,
       revision: revision.value,
       ring: selectionRing(),
+      linkCount: linkCount(buf, el.value),
       dimensions: dimensions.value,
       linkThickness: settings.value.linkThickness,
       nodeSize: settings.value.nodeSize,
@@ -455,9 +479,7 @@ function rebuild() {
     dimensions.value,
     settings.value.nodeSize,
   );
-  restyle(buf, drawState());
-  revision.value++;
-  labelsDirty = true;
+  applyStyle(buf);
 }
 
 // --- interaction -------------------------------------------------------------------------------
@@ -770,6 +792,12 @@ onBeforeUnmount(() => {
     role="img"
     aria-label="Interactive force-directed graph of the Neo4j nodes"
   ></div>
+  <p
+    v-if="linkPercent < 100"
+    class="pointer-events-none absolute top-16 right-4 z-10 max-w-[calc(100%-264px-3rem)] text-right text-sm text-fg-muted"
+  >
+    {{ linkPercent }}% of links drawn · zoom in for more
+  </p>
   <!-- Labels as DOM rather than canvas: constant size at any zoom, crisp at any DPI, and
        always over the graph. The container ignores pointer events so it never steals a drag
        from the canvas; the labels themselves accept them, so clicking a name selects its node. -->
