@@ -1,8 +1,9 @@
 import { computed, markRaw, ref, shallowRef, watch } from 'vue'
-import { apiFetch } from '../api'
+import { apiFetch, apiUrl } from '../api'
 import { decodeGraph, readGraph } from '../graph/binary'
+import { findShelf, openShelf } from '../graph/steady'
 import { searchVisible } from './useSearch'
-import { dimensions } from './useViewMode'
+import { dimensions, type Dimensions } from './useViewMode'
 import type {
   GraphData,
   GraphLink,
@@ -18,13 +19,55 @@ import type {
 // reactivity would wrap every one of them in a proxy for no benefit — the renderer reads them
 // into typed arrays and never mutates them. The graph is only ever replaced wholesale, so
 // identity reactivity is all that is needed.
-const data = shallowRef<GraphData>(markRaw({ nodes: [], links: [] }))
+const data = shallowRef<GraphData>(
+  markRaw({ nodes: [], links: [], dimensions: dimensions.value, shelf: '' }),
+)
+let request: { dims: Dimensions; cancel: AbortController; counts: boolean } | null = null
 const loading = ref(false)
 const error = ref<string | null>(null)
 const hidden = ref<Set<string>>(new Set())
 const query = ref('')
 /** Timings for the most recent load — the measurement baseline for the performance work. */
 const perf = ref<LoadPerf | null>(null)
+
+/** Lets the browser draw and answer input before the work goes on. */
+function nextTask(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve))
+}
+
+const USUAL_WAIT_S = 10
+const LONGEST_WAIT_S = 3600
+const HTTP_DATE = /^[A-Z][a-z]+, .+ GMT$/
+const layoutWait = ref(0)
+let waitTimer: ReturnType<typeof setInterval> | undefined
+
+/** Returns the seconds that a `Retry-After` header asks for, as a number or a date, at most an hour; a missing or unusable one counts as ten. */
+function waitAskedBy(header: string | null): number {
+  const value = header?.trim() ?? ''
+  let seconds = NaN
+  if (/^\d+$/.test(value)) seconds = Number(value)
+  else if (HTTP_DATE.test(value)) seconds = Math.max(0, (Date.parse(value) - Date.now()) / 1000)
+  return Number.isNaN(seconds) ? USUAL_WAIT_S : Math.min(seconds, LONGEST_WAIT_S)
+}
+
+/** Counts down the seconds until the server takes the next request for a new layout. */
+function awaitLayout(seconds: number) {
+  const until = Date.now() + seconds * 1000
+  const count = () => {
+    layoutWait.value = Math.max(0, Math.ceil((until - Date.now()) / 1000))
+    if (layoutWait.value === 0) clearInterval(waitTimer)
+  }
+  clearInterval(waitTimer)
+  waitTimer = setInterval(count, 1000)
+  count()
+}
+
+/** Ends the countdown, and keeps a request that is still on its way from starting one. */
+function endWait() {
+  clearInterval(waitTimer)
+  layoutWait.value = 0
+  if (request) request.counts = false
+}
 
 const GROUP_STORAGE_KEY = 'graph-viz.selected-group.v1'
 
@@ -190,24 +233,33 @@ function reconcileFocus() {
 watch(searchVisible, () => reconcileFocus())
 
 export function useGraph() {
-  /**
-   * Fetch the graph. `refresh` bypasses the server's cache (`?refresh=1`) — without it a
-   * reload just re-reads the same cached payload, so there would be no way to see new data
-   * until the server TTL expired.
-   */
-  async function load(opts: { refresh?: boolean } = {}) {
-    if (loading.value) return
+  /** Fetches the graph for the chosen mode, past the server's cache with `refresh` and laid out again with `newLayout`; a request for the other mode is dropped, and one for this mode is left to finish. */
+  async function load(opts: { refresh?: boolean; newLayout?: boolean } = {}) {
+    const dims = dimensions.value
+    if (request?.dims === dims) return
+    request?.cancel.abort()
+    const mine = { dims, cancel: new AbortController(), counts: true }
+    request = mine
+    const wanted = () => request === mine && dims === dimensions.value
     loading.value = true
     error.value = null
     try {
       const t0 = performance.now()
       // The backend lays out per dimensionality — a 3D layout is a genuinely different
       // computation, not a projection — so the mode is part of the request.
-      const params: Record<string, string> = { dims: String(dimensions.value), format: 'binary' }
+      const params: Record<string, string> = { dims: String(dims), format: 'binary' }
       if (opts.refresh) params.refresh = '1'
-      const res = await apiFetch('api/graph', params)
+      if (opts.newLayout) params.layout = 'new'
+      const res = await apiFetch('api/graph', params, { signal: mine.cancel.signal })
+      if (!wanted()) return
+      if (res.status === 429 && opts.newLayout) {
+        if (mine.counts) awaitLayout(waitAskedBy(res.headers.get('retry-after')))
+        return
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      if (opts.newLayout) endWait()
       const body = await readGraph(res)
+      if (!wanted()) return
       const t1 = performance.now()
       const parsed = decodeGraph(body)
       const t2 = performance.now()
@@ -219,12 +271,20 @@ export function useGraph() {
         n.nameLower = n.name.toLowerCase()
         n.r = radiusOf(n.deg)
         // World radius is derived from the layout scale in buildBuffers, once it is known.
-        n.rw = 0
+        n.rw = n.r
         n.z ??= 0
+        n.hx = n.x
+        n.hy = n.y
+        n.hz = n.z
       }
+      const shelf = apiUrl('api/graph', { dims: params.dims })
+      const found = await findShelf(shelf)
+      await nextTask()
+      if (!wanted()) return
+      openShelf(shelf, nodes, found)
       const t3 = performance.now()
 
-      data.value = markRaw({ nodes, links: parsed.links })
+      data.value = markRaw({ nodes, links: parsed.links, dimensions: dims, shelf })
 
       // Ensure selectedGroup is valid for the loaded data
       const groups = availableGroups.value
@@ -250,9 +310,12 @@ export function useGraph() {
       console.info('[graph] load', { ...perf.value })
       reconcileFocus()
     } catch (e) {
-      error.value = e instanceof Error ? e.message : String(e)
+      if (request === mine) error.value = e instanceof Error ? e.message : String(e)
     } finally {
-      loading.value = false
+      if (request === mine) {
+        request = null
+        loading.value = false
+      }
     }
   }
 
@@ -347,6 +410,8 @@ export function useGraph() {
     data,
     loading,
     error,
+    layoutWait,
+    endWait,
     perf,
     selectedGroup,
     availableGroups,

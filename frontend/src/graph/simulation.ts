@@ -1,5 +1,8 @@
-import type { GraphLink, GraphNode } from '../types'
+import type { GraphData, GraphNode } from '../types'
+import { searchVisible } from '../composables/useSearch'
+import { placeNew } from './around'
 import { DEFAULT_SETTINGS, type LayoutSettings } from './settings'
+import { forcesOf, planSettle, shelve } from './steady'
 
 /**
  * The client-side polish pass over the server's layout — **driven from a Web Worker.**
@@ -34,17 +37,7 @@ export interface SimulationCallbacks {
 }
 
 export interface SimulationHandle {
-  /** Start (or restart) over the given nodes and links, in 2 or 3 dimensions. Fewer than two
-   *  nodes is a no-op. */
-  start: (
-    nodes: GraphNode[],
-    links: GraphLink[],
-    dimensions: 2 | 3,
-    /** Length scale to hold the forces in equilibrium with — the server layout's median edge. */
-    dist: number,
-    /** The user's force sliders for this mode. */
-    settings?: LayoutSettings,
-  ) => void
+  start: (graph: GraphData, dist: number, settings?: LayoutSettings) => void
   stop: () => void
   /** Release the worker. After this the handle is dead. */
   dispose: () => void
@@ -54,8 +47,57 @@ export interface SimulationHandle {
 /** Positions from the worker, with the number of the run they belong to. */
 type WorkerMessage = { type: 'tick' | 'end'; run: number; positions: Float32Array }
 
+/** A settle under way: its graph, and the name of its forces unless the result is not to be remembered. */
+interface Run {
+  graph: GraphData
+  forces: string | null
+}
+
 /** Resolve a link end to a node id — links may carry either the id or the node itself. */
 type LinkEnd = (end: string | GraphNode) => string
+
+const pairsByGraph = new WeakMap<GraphData, Int32Array<ArrayBuffer>>()
+
+/** Returns the links of a graph as pairs of node numbers, without those that lead out of it, and keeps them for the next time. */
+function pairsOf(graph: GraphData, linkEnd: LinkEnd): Int32Array<ArrayBuffer> {
+  const ready = pairsByGraph.get(graph)
+  if (ready) return ready
+  const { nodes, links } = graph
+  const index = new Map(nodes.map((node, i) => [node.id, i]))
+  const pairs = new Int32Array(links.length * 2)
+  let m = 0
+  for (const l of links) {
+    const s = index.get(linkEnd(l.source))
+    const t = index.get(linkEnd(l.target))
+    if (s === undefined || t === undefined) continue
+    pairs[m * 2] = s
+    pairs[m * 2 + 1] = t
+    m++
+  }
+  const found = pairs.subarray(0, m * 2)
+  pairsByGraph.set(graph, found)
+  return found
+}
+
+/** Puts the nodes of a graph where a settle has them. */
+function place({ nodes }: GraphData, positions: Float32Array) {
+  const n = Math.min(nodes.length, positions.length / 3)
+  for (let i = 0; i < n; i++) {
+    nodes[i].x = positions[i * 3]
+    nodes[i].y = positions[i * 3 + 1]
+    nodes[i].z = positions[i * 3 + 2]
+  }
+}
+
+/** Puts known nodes where they settled and new ones near their neighbours; returns false, and moves nothing, for a graph that a settle would lay out whole. */
+export function arrange(graph: GraphData, settings: LayoutSettings, linkEnd: LinkEnd): boolean {
+  if (graph.nodes.length === 0) return false
+  const { positions, anchors } = planSettle(graph, forcesOf(settings))
+  if (!anchors) return false
+  const complete = !anchors.fixed.includes(0)
+  place(graph, complete ? positions : placeNew(positions, pairsOf(graph, linkEnd), anchors))
+  return true
+}
 
 export function createSimulation(
   cb: SimulationCallbacks,
@@ -63,28 +105,24 @@ export function createSimulation(
 ): SimulationHandle {
   const worker = new Worker(new URL('./layout.worker.ts', import.meta.url), { type: 'module' })
   let running = false
-  /** The node array the in-flight run belongs to. A late message from a superseded run would
-   *  otherwise write positions into whatever graph is loaded now. */
-  let active: GraphNode[] | null = null
+  let active: Run | null = null
   let current = 0
 
   worker.onmessage = (e: MessageEvent<WorkerMessage>) => {
     const { type, run, positions } = e.data
-    const nodes = active
-    if (!nodes || run !== current) return
-    const n = Math.min(nodes.length, positions.length / 3)
-    for (let i = 0; i < n; i++) {
-      nodes[i].x = positions[i * 3]
-      nodes[i].y = positions[i * 3 + 1]
-      nodes[i].z = positions[i * 3 + 2]
-    }
-    if (type === 'end') {
-      running = false
-      active = null
-      cb.onEnd()
-    } else {
-      cb.onTick()
-    }
+    if (!active || run !== current) return
+    if (type === 'end') return finish(active, positions)
+    place(active.graph, positions)
+    cb.onTick()
+  }
+
+  /** Ends a settle with its last positions, and remembers them. */
+  function finish({ graph, forces }: Run, positions: Float32Array) {
+    running = false
+    active = null
+    place(graph, positions)
+    if (forces !== null) shelve(graph, forces)
+    cb.onEnd()
   }
 
   function stop() {
@@ -94,43 +132,26 @@ export function createSimulation(
     active = null
   }
 
+  /** Starts a settle, or starts again, in the mode the graph was laid out for; the forces keep to `dist`, the usual link length of the server's layout. */
   function start(
-    nodes: GraphNode[],
-    links: GraphLink[],
-    dimensions: 2 | 3 = 2,
-    dist = 30,
-    settings: LayoutSettings = DEFAULT_SETTINGS[dimensions],
+    graph: GraphData,
+    dist: number,
+    settings: LayoutSettings = DEFAULT_SETTINGS[graph.dimensions],
   ) {
+    const { nodes, dimensions } = graph
     stop()
-    if (nodes.length < 2) return
+    if (nodes.length === 0) return
+    const searching = searchVisible.value !== null
+    const forces = searching ? null : forcesOf(settings)
+    const { positions, anchors } = planSettle(graph, forces)
+    if (nodes.length === 1) return finish({ graph, forces }, positions)
 
-    const index = new Map<string, number>()
-    const positions = new Float32Array(nodes.length * 3)
-    const radii = new Float32Array(nodes.length)
-    for (let i = 0; i < nodes.length; i++) {
-      const node = nodes[i]
-      index.set(node.id, i)
-      positions[i * 3] = node.x
-      positions[i * 3 + 1] = node.y
-      positions[i * 3 + 2] = dimensions === 3 ? (node.z ?? 0) : 0
-      // Snapshotted here rather than read live in the worker: see the note on the collide force.
-      radii[i] = node.rw * 1.1
-    }
-
+    // Snapshotted here rather than read live in the worker: see the note on the collide force.
+    const radii = Float32Array.from(nodes, (node) => node.rw * 1.1)
     // Index pairs, so no string crosses the boundary and the worker needs no id map.
-    const pairs = new Int32Array(links.length * 2)
-    let m = 0
-    for (const l of links) {
-      const s = index.get(linkEnd(l.source))
-      const t = index.get(linkEnd(l.target))
-      if (s === undefined || t === undefined) continue
-      pairs[m * 2] = s
-      pairs[m * 2 + 1] = t
-      m++
-    }
-    const links2 = pairs.subarray(0, m * 2)
+    const pairs = pairsOf(graph, linkEnd).slice()
 
-    active = nodes
+    active = { graph, forces }
     running = true
     current++
 
@@ -157,14 +178,14 @@ export function createSimulation(
         type: 'start',
         positions,
         radii,
-        links: links2,
+        links: pairs,
         dimensions,
         dist,
         settings: plain,
         immediate,
+        anchors,
         run: current,
       },
-      // `links2` may be a view onto `pairs`; transfer the backing buffer once.
       [positions.buffer, radii.buffer, pairs.buffer],
     )
   }

@@ -44,11 +44,16 @@ function nodesAt(at, count) {
   return Array.from({ length: count }, (_, i) => ({ id: `${i}`, x: at, y: at, z: at, rw: 1 }))
 }
 
+/** Returns a graph in 3D of nodes without links. */
+function graphOf(nodes) {
+  return { nodes, links: [], dimensions: 3, shelf: 'driven' }
+}
+
 test('results that a replaced run had already sent do not touch the new run', () => {
   const { simulation, starts, calls, answer } = createDriven()
   const nodes = nodesAt(1, 3)
-  simulation.start(nodesAt(0, 2), [], 3, 30)
-  simulation.start(nodes, [], 3, 30)
+  simulation.start(graphOf(nodesAt(0, 2)), 30)
+  simulation.start(graphOf(nodes), 30)
   answer(starts[0], 'tick', 50)
   answer(starts[0], 'end', 50)
   assert.deepEqual(nodes, nodesAt(1, 3))
@@ -62,7 +67,7 @@ test('results that a replaced run had already sent do not touch the new run', ()
 test('results that arrive after a stop are ignored', () => {
   const { simulation, starts, calls, answer } = createDriven()
   const nodes = nodesAt(1, 2)
-  simulation.start(nodes, [], 3, 30)
+  simulation.start(graphOf(nodes), 30)
   simulation.stop()
   answer(starts[0], 'end', 50)
   assert.deepEqual(nodes, nodesAt(1, 2))

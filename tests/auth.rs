@@ -7,7 +7,7 @@ use axum::http::{header, Request, StatusCode};
 use neo4j_graph_viz::build_router;
 use neo4j_graph_viz::embed::EmbedOptions;
 use neo4j_graph_viz::graph::FetchOptions;
-use neo4j_graph_viz::layout::LayoutOptions;
+use neo4j_graph_viz::layout::{LayoutOptions, Layouts};
 use neo4j_graph_viz::search::SearchOptions;
 use neo4j_graph_viz::state::{AppState, Source};
 use nuvek_auth::{AuthConfig, Authenticator};
@@ -28,6 +28,10 @@ fn test_state() -> Arc<AppState> {
         search: SearchOptions::default(),
         embed: EmbedOptions::from_env().expect("embed"),
         cache: RwLock::new(HashMap::new()),
+        layouts: Arc::new(tokio::sync::Mutex::new(Layouts::open(
+            None,
+            LayoutOptions::default(),
+        ))),
         ttl: Duration::from_secs(60),
         refreshing: Mutex::new(HashSet::new()),
         embeddings: RwLock::new(None),

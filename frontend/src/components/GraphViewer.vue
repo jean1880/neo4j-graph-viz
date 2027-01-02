@@ -29,7 +29,7 @@ function applyConfig() {
 applyConfig()
 watch(() => [props.baseUrl, props.getToken, props.onAuthError] as const, applyConfig)
 
-const { load, clearSelection, hoveredNode } = useGraph()
+const { load, endWait, clearSelection, hoveredNode } = useGraph()
 
 const rootEl = ref<HTMLElement | null>(null)
 const tipX = ref(0)
@@ -62,6 +62,7 @@ onMounted(() => {
   window.addEventListener('keydown', onKeydown)
 })
 onBeforeUnmount(() => {
+  endWait()
   if (tipFrame) cancelAnimationFrame(tipFrame)
   window.removeEventListener('mousemove', onMouseMove)
   window.removeEventListener('keydown', onKeydown)

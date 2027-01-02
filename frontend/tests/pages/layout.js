@@ -1,4 +1,5 @@
 import { GpuLayout } from '/src/graph/gpu/gpuLayout.ts'
+import { soon } from '/tests/deadline.js'
 
 const ALPHA = 0.35
 const DECAY = 0.6
@@ -47,6 +48,47 @@ export function makeGraph(n, clustered, dimensions = 2) {
     centre: 0.01,
     distanceMax: 40 * reach,
   }
+}
+
+/** Builds a graph with links between near nodes, in which the last ones are new and the known ones have moved away from home. */
+function makeMesh(known, added, dimensions = 2) {
+  const nodes = known + added
+  const random = generator(5)
+  const side = Math.ceil(nodes ** (1 / dimensions))
+  const ids = Uint32Array.from({ length: nodes }, (_, i) => i)
+  for (let i = nodes - 1; i > 0; i--) {
+    const j = Math.floor(random() * (i + 1))
+    ;[ids[i], ids[j]] = [ids[j], ids[i]]
+  }
+  const homes = new Float32Array(nodes * 3)
+  const links = []
+  for (let cell = 0; cell < nodes; cell++) {
+    for (let axis = 0; axis < dimensions; axis++) {
+      const step = side ** axis
+      const at = Math.floor(cell / step) % side
+      homes[ids[cell] * 3 + axis] = (at - side / 2 + random() * 0.5) * 40
+      if (at + 1 < side && cell + step < nodes) links.push(ids[cell], ids[cell + step])
+    }
+  }
+  const fixed = new Uint8Array(nodes).fill(1, 0, known)
+  const positions = homes.map((at, k) => (fixed[Math.floor(k / 3)] && k % 3 < dimensions ? at * 1.25 + 7 : at))
+  const radii = new Float32Array(nodes).fill(4)
+  return { positions, radii, links: Int32Array.from(links), dimensions, dist: 40, anchors: { fixed, homes } }
+}
+
+/** Returns how many numbers of known nodes changed, and the longest way from a new node to its nearest neighbour as a share of the usual link. */
+function placesOf({ positions: before, links, anchors: { fixed } }, after) {
+  const moved = after.reduce((sum, at, k) => sum + (fixed[Math.floor(k / 3)] && !Object.is(at, before[k]) ? 1 : 0), 0)
+  const nearest = new Float32Array(fixed.length).fill(Infinity)
+  const lengths = new Float32Array(links.length / 2).map((_, e) => {
+    const [s, t] = [links[e * 2], links[e * 2 + 1]]
+    const length = Math.hypot(...[0, 1, 2].map((axis) => after[s * 3 + axis] - after[t * 3 + axis]))
+    for (const i of [s, t]) nearest[i] = Math.min(nearest[i], length)
+    return length
+  })
+  const usual = lengths.sort()[lengths.length >> 1]
+  const near = nearest.reduce((most, length, i) => (fixed[i] ? most : Math.max(most, length)), 0) / usual
+  return { moved, near }
 }
 
 /** Computes the force on one node from every other node and from its links. */
@@ -276,7 +318,7 @@ async function supersede(gpu) {
     }
   })
   const old = gpu.run([ALPHA, ALPHA, ALPHA, ALPHA]).finally(() => (ended = true))
-  await submitted
+  await soon('the first step', submitted)
   const before = { steps, ended }
   delete queue.submit
   gpu.load(makeGraph(500, false))
@@ -569,12 +611,12 @@ function meanMove(from, to) {
   return sum / (to.length / 3)
 }
 
-/** Starts the real worker on a graph, which may get useless results after some good ones, and returns what it sent and still holds. */
-async function work(_, { nodes, spoiled, stop, goodResults, linked }) {
+/** Starts the real worker on a graph, which may have known nodes or get useless results after some good ones, and returns what it sent and still holds. */
+async function work(_, { nodes, added, spoiled, stop, goodResults, linked, dimensions: wanted }) {
   const worker = new Worker('/tests/pages/worker.js', { type: 'module' })
   const waiting = new Map()
   const sent = []
-  const next = (type) => new Promise((resolve) => waiting.set(type, resolve))
+  const next = (type) => soon(`the worker's ${type}`, new Promise((resolve) => waiting.set(type, resolve)))
   worker.onmessage = ({ data }) => {
     if (data.positions) sent.push(data)
     waiting.get(data.type)?.(data)
@@ -582,14 +624,17 @@ async function work(_, { nodes, spoiled, stop, goodResults, linked }) {
   worker.onerror = (event) => [...waiting.values()].forEach((done) => done({ error: event.message }))
   const { error } = await next('ready')
   if (error) throw new Error(error)
-  const { positions, radii, links, dimensions, dist } = linked ? makeGraph(nodes, true) : withoutLinks(nodes)
+  const known = added === undefined ? null : makeMesh(nodes, added, wanted)
+  const { positions, radii, links, dimensions, dist, anchors } = known ?? (linked ? makeGraph(nodes, true) : withoutLinks(nodes))
   if (spoiled !== undefined) positions[0] = Number(spoiled)
   if (goodResults !== undefined) worker.postMessage({ type: 'spoil', goodResults })
   const settings = { linkDistance: 1, repel: 1, linkForce: 0.3, centreForce: 0.01 }
   const done = next(stop ? 'tick' : 'end')
-  const graph = { positions, radii, links, dimensions, dist }
+  const graph = { positions, radii, links, dimensions, dist, anchors }
   worker.postMessage({ type: 'start', ...graph, settings, immediate: false, run: 7 })
+  const from = performance.now()
   const last = await done
+  const took = performance.now() - from
   if (stop) worker.postMessage({ type: 'stop' })
   await new Promise((resolve) => setTimeout(resolve, 200))
   const counted = next('count')
@@ -603,6 +648,11 @@ async function work(_, { nodes, spoiled, stop, goodResults, linked }) {
     finite: sent.every((result) => result.positions.every(Number.isFinite)),
     runs: [...new Set(sent.map((result) => result.run))],
     results: sent.length,
+    took,
+  }
+  if (known) {
+    const places = sent.map((result) => placesOf(known, result.positions))
+    Object.assign(found, { moved: Math.max(...places.map(({ moved }) => moved)), near: places.at(-1).near })
   }
   if (goodResults > 0) {
     const [good, after] = [sent[goodResults - 1].positions, sent[goodResults].positions]
@@ -612,7 +662,49 @@ async function work(_, { nodes, spoiled, stop, goodResults, linked }) {
   return found
 }
 
+/** Settles a graph on the card through the page's own code, adds nodes, and returns how far the others moved here and in a later page. */
+async function steady(_, { nodes, added, dimensions }) {
+  const { createSimulation } = await import('/src/graph/simulation.ts')
+  const { DEFAULT_SETTINGS } = await import('/src/graph/settings.ts')
+  const page = await import('/src/graph/steady.ts')
+  const later = await import('/src/graph/steady.ts?later')
+  const graph = makeGraph(nodes + added, true, dimensions)
+  const shelf = `${dimensions}D`
+  const load = (count) =>
+    Array.from({ length: count }, (_, i) => {
+      const [x, y, z] = graph.positions.subarray(i * 3, i * 3 + 3)
+      return { id: `${i}`, x, y, z, hx: x, hy: y, hz: z, rw: 4 }
+    })
+  const links = (count) =>
+    Array.from({ length: count * 3 }, (_, e) => ({ source: `${e % count}`, target: `${graph.links[e * 2 + 1] % nodes}` }))
+  const whole = (loaded) => ({ nodes: loaded, links: links(loaded.length), dimensions, shelf })
+  const settle = async (loaded) => {
+    page.openShelf(shelf, loaded, await soon('the stored places', page.findShelf(shelf)))
+    const settled = new Promise((resolve) => {
+      const simulation = createSimulation({ onTick() {}, onEnd: resolve }, (end) => end)
+      simulation.start(whole(loaded), graph.dist)
+    })
+    await soon('a settle', settled)
+    return loaded
+  }
+  const before = await settle(load(nodes))
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  const fresh = load(nodes + added)
+  later.openShelf(shelf, fresh, await soon('the stored places', later.findShelf(shelf)))
+  const plan = later.planSettle(whole(fresh), later.forcesOf(DEFAULT_SETTINGS[dimensions]))
+  const after = await settle(load(nodes + added))
+  const farthest = (at) => Math.max(...before.map(({ x, y, z }, i) => Math.hypot(...[x, y, z].map((c, axis) => c - at(i)[axis]))))
+  return {
+    settled: farthest((i) => graph.positions.subarray(i * 3, i * 3 + 3)),
+    here: farthest((i) => [after[i].x, after[i].y, after[i].z]),
+    later: farthest((i) => plan.positions.subarray(i * 3, i * 3 + 3)),
+    stay: plan.anchors?.fixed.reduce((sum, mark) => sum + mark, 0),
+    finite: after.every(({ x, y, z }) => [x, y, z].every(Number.isFinite)),
+  }
+}
+
 const jobs = {
+  steady,
   compareForces,
   settle,
   dense,

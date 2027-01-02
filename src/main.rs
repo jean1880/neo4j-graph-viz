@@ -11,6 +11,7 @@ use tokio::sync::RwLock;
 
 use neo4j_graph_viz::embed::EmbedOptions;
 use neo4j_graph_viz::graph::FetchOptions;
+use neo4j_graph_viz::layout::Layouts;
 use neo4j_graph_viz::search::SearchOptions;
 use neo4j_graph_viz::state::AppState;
 use neo4j_graph_viz::{build_router, config, util, AUTH_ENV_PREFIX};
@@ -30,6 +31,7 @@ async fn main() -> Result<()> {
 
     let opts = FetchOptions::from_env()?;
     let layout = config::layout_options_from_env()?;
+    let layouts = Layouts::open(config::layout_file_from_env(), layout);
     let source = config::build_source().await?;
 
     let embed_opts = EmbedOptions::from_env()?;
@@ -48,6 +50,7 @@ async fn main() -> Result<()> {
         search: SearchOptions::default(),
         embed: embed_opts,
         cache: RwLock::new(HashMap::new()),
+        layouts: Arc::new(tokio::sync::Mutex::new(layouts)),
         ttl: Duration::from_secs(ttl_secs),
         refreshing: Mutex::new(HashSet::new()),
         embeddings: RwLock::new(None),

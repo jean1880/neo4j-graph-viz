@@ -289,6 +289,108 @@ much at 60 000 nodes. A cell pushes slightly less than one body at its centre wo
 depends on its spread; in a plane that correction is exactly zero. And the nodes are sorted again
 sooner, because an ageing order costs more.
 
+## Done: known nodes stay when the graph changes
+
+`src/layout/steady.rs` on the server, `frontend/src/graph/steady.ts` and `around.ts` in the page. Measured
+with the fixture on a four-thread laptop, the page's code running in Node with d3. Movement of the nodes
+that were there before, as a share of the graph's diameter (the middle 99% of its nodes), as median / 99th
+percentile / largest:
+
+| 10 000 nodes, added | Server | Page, only the server pinned | Page, now |
+|---|---|---|---|
+| 1%, 2D | 0 / 0 / 0 | 1.0% / 6.5% / 22% | **0 / 0 / 0** |
+| 5%, 2D | 0 / 0 / 0 | 1.7% / 13% / 31% | **0 / 0 / 0** |
+| 20%, 2D | 0 / 0 / 0 | 4.3% / 21% / 34% | **0 / 0 / 0** |
+| 1%, 3D | 0 / 0 / 0 | 1.2% / 7.5% / 28% | **0 / 0 / 0** |
+| 5%, 3D | 0 / 0 / 0 | 2.3% / 15% / 29% | **0 / 0 / 0** |
+| 20%, 3D | 0 / 0 / 0 | 5.1% / 21% / 35% | **0 / 0 / 0** |
+
+At 60 000 nodes both stages also give 0 / 0 / 0 for 1%, 5% and 20%, in 2D and 3D. The middle column is the
+trap: the settle expands the layout several times over and amplifies any difference in its input.
+
+Placing 1% at 60 000 nodes takes the server 0.6 s instead of 4 s.
+
+**The page settles new nodes on the CPU**, in the worker, with or without a graphics card. Only a graph
+of which more than a quarter is new goes to the card, as does a whole new layout. Time until the last position, for the
+worker alone on the desktop's CPU, medians of three (at 1 000 000 one run):
+
+| Added | 2D | 3D |
+|---|---|---|
+| 1% at 60 000 | 0.33 s | 0.37 s |
+| 20% at 60 000 | 6.3 s | 7.3 s |
+| 1% at 1 000 000 | 12 s | 13 s |
+
+In those runs the server's places came from a whole layout of all nodes. It takes several times as long when
+the server itself has placed the new nodes among kept ones, as it does in use. The whole viewer, on the
+four-thread laptop with its integrated Intel GPU, 2D, one run each, after a restart of the server with more
+nodes:
+
+| Added | Known nodes in place | Settled | Frames, median / 95th percentile | Longest gap |
+|---|---|---|---|---|
+| 1% at 60 000 | 20 ms | 2.4 s | 17 / 23 ms | 80 ms |
+| 20% at 60 000 | 32 ms | 25 s | 17 / 17 ms | 63 ms |
+| 20% at 60 000, without WebGPU | 37 ms | 29 s | 17 / 19 ms | 61 ms |
+| 1% at 1 000 000 | 0.2 s | 87 s | 17 / 17 ms | 1.5 s |
+
+The gaps in that table were measured from the arrival of the graph on, so they leave out the longest one, in
+which the page reads the reply and builds the picture. From the click on, 1% added at 60 000 nodes, on the same
+laptop at 1920×1080, each number one run:
+
+| Longest gap between frames | Server's places shown first, fitted view | Known nodes in place at once, zoomed in | The same, fitted view |
+|---|---|---|---|
+| Refresh, 2D | 1.01, 1.12 s | **0.43, 0.48 s** | 0.76 s |
+| Refresh, 3D | 0.60, 0.63 s | **0.38, 0.40 s** | 0.31 s |
+
+In the run of 0.76 s everything took about twice as long, the settle in the worker too.
+
+The second in 2D was not the page's own work. The camera had been fitted to the server's small layout and then
+stood inside the much larger remembered one, where the card draws huge nodes on top of each other. What is left
+is one task of the page: putting the nodes in place, building the buffers and styling them. It is about 50 to
+100 ms longer than before, because the nodes are now in place before the picture and not after it. Reading the
+reply is a task of its own, 0.09 to 0.16 s.
+
+**What the user sees meanwhile:** the old picture until the new one is ready, then the known nodes where they
+were and the new ones near their neighbours, at once. The camera stays where it was, also when the settle ends.
+A mode that was visited before comes back with its own camera, and the picture of the mode that is left stays
+until then. Only a graph the page does not know, a table choice and a new layout are fitted. Then only the new ones shift, in small steps, and the page can be used. With reduced motion there are
+no steps between the first picture and the last.
+
+The steps come at least 50 ms apart, or 10 ms for every 1 000 nodes where that is more, because the page writes
+every position back into its node objects and draws everything again: about 0.9 s at 1 000 000 nodes. Sending
+each tick blocked the page there for 86 of 108 s. Now it is 10 of 87 s, a stall of about a second in every ten.
+
+**What starts a settle again:** another table, a search and its end, a refresh, a change between 2D and 3D,
+and a force slider. Hiding, showing or isolating types does not: a settle always takes the whole table, hidden
+types included, so a hidden type leaves its space empty and comes back where it was. Another table settles by
+itself. Known nodes stay through a restart, also when new ones were still settling; those start again from
+their neighbours. Only a force slider and a whole new layout move everything, and a search arranges what it
+finds for as long as it lasts. A result is remembered under the mode and the forces it was settled with, and
+nothing settles while the graph of the other mode is on its way.
+
+**The page's own limit:** when more than a quarter of a table is new to the page, the whole table is laid out on
+the card, known nodes included. It is the server's limit for the whole graph, and it bounds the work on the CPU.
+Where many new nodes crowd together a tick still takes long, so the worker looks for a stop several times
+during one, at least every million comparisons or so.
+
+**Reading the remembered places** of 1 000 000 nodes takes 92 to 215 ms, and of 60 000 nodes 6 to 13 ms. The
+page waits a second for them at most. Places that took longer are never overwritten.
+
+**The limits.** Mean link length per node on the server against a whole new layout, 10 000 nodes:
+
+| Change | 2D | 3D |
+|---|---|---|
+| 20% added | +7% | +4% |
+| 25% added | +9% | +5% |
+| 33% added | +12% | +7% |
+| 20% of the links rewired | +19% | +20% |
+| 40% of the links rewired | +38% | +40% |
+
+25% added is the limit: links stay within a tenth of a new layout, and after the page's settle their mean
+length is the same as in a new one. Refreshes that each add 1% end up where one large step does, and the 34th
+lays everything out again. Rewired links are laid out again once the length per node has grown by a fifth
+and one ideal link length. Removing nodes never stretches anything; below half, what is left is scattered
+over the space of a graph twice its size, so it is laid out again.
+
 ## Done: a large graph draws a share of its links
 
 At a million links drawing is the slow part, unlike at 60 000 nodes: an overview frame took 472 to

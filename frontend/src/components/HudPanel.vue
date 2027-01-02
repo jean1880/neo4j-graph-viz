@@ -6,7 +6,7 @@ import LayoutSettings from './LayoutSettings.vue'
 import TableSelector from './TableSelector.vue'
 import TypeLegend from './TypeLegend.vue'
 
-const { stats, loading, error, load, selectedGroup, nodeById } = useGraph()
+const { stats, loading, error, layoutWait, load, selectedGroup, nodeById } = useGraph()
 const { query, searchResult, searching, searchError, breadth, runSearch, clearSearch } =
   useSearch()
 
@@ -42,6 +42,7 @@ const title = import.meta.env.VITE_APP_TITLE || 'Graph Viewer'
 // The server caches the graph for GRAPH_CACHE_TTL_SECS, so a plain reload re-reads the same
 // payload — this is the only way to pull fresh data before the TTL expires.
 const refresh = () => load({ refresh: true })
+const newLayout = () => load({ newLayout: true })
 
 const pill = 'rounded-full border border-border-strong px-1.25 text-xs'
 </script>
@@ -68,6 +69,18 @@ const pill = 'rounded-full border border-border-strong px-1.25 text-xs'
         <span aria-hidden="true">⟳</span>
       </button>
     </div>
+    <button
+      type="button"
+      class="mb-3 cursor-pointer rounded-sm text-sm text-primary underline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary disabled:cursor-default disabled:opacity-40"
+      :disabled="loading"
+      title="Lay the whole graph out again, for everyone who uses this viewer"
+      @click="newLayout"
+    >
+      New layout
+    </button>
+    <p v-if="layoutWait > 0" class="-mt-2 mb-3 text-sm text-fg-muted" role="timer">
+      New layout possible again in {{ layoutWait }} s
+    </p>
     <TableSelector class="mb-3" />
     <input
       v-model="query"

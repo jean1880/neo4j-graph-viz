@@ -10,7 +10,7 @@ use neo4j_graph_viz::embed::EmbedOptions;
 use neo4j_graph_viz::graph::{
     encode, FetchOptions, GraphData, GraphLink, GraphNode, FORMAT_VERSION,
 };
-use neo4j_graph_viz::layout::LayoutOptions;
+use neo4j_graph_viz::layout::{LayoutOptions, Layouts};
 use neo4j_graph_viz::search::SearchOptions;
 use neo4j_graph_viz::state::{AppState, Source};
 use nuvek_auth::{AuthConfig, Authenticator};
@@ -113,6 +113,10 @@ async fn the_route_answers_each_format() {
         search: SearchOptions::default(),
         embed: EmbedOptions::from_env().unwrap(),
         cache: RwLock::new(HashMap::new()),
+        layouts: Arc::new(tokio::sync::Mutex::new(Layouts::open(
+            None,
+            LayoutOptions::default(),
+        ))),
         ttl: Duration::from_secs(60),
         refreshing: Mutex::new(HashSet::new()),
         embeddings: RwLock::new(None),

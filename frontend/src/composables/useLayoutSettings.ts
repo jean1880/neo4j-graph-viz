@@ -53,6 +53,11 @@ watch(
 /** The settings for whichever mode is on screen. Editing this edits that mode alone. */
 const settings = computed<LayoutSettings>(() => store[dimensions.value])
 
+/** Returns the settings of a mode, whether or not it is the chosen one. */
+function settingsOf(mode: Dimensions): LayoutSettings {
+  return store[mode]
+}
+
 function set(key: SettingKey, value: number) {
   store[dimensions.value][key] = value
 }
@@ -69,7 +74,7 @@ const isDefault = computed(() => {
 })
 
 export function useLayoutSettings() {
-  return { settings, set, reset, isDefault }
+  return { settings, settingsOf, set, reset, isDefault }
 }
 
 /** The raw computed, for modules that want the values without the whole store. */

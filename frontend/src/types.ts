@@ -21,7 +21,7 @@ export interface RawGraphNode {
   z?: number
 }
 
-/** A node after `useGraph` stamps the derived render fields onto it at load. */
+/** A node after `useGraph` stamps the derived render fields onto it at load; `hx`, `hy` and `hz` are where the server put it. */
 export interface GraphNode extends RawGraphNode {
   /** Lowercased `name`. The canvas tests every node against the search term on every frame;
    *  computing this there cost one string allocation per node per frame. */
@@ -33,6 +33,9 @@ export interface GraphNode extends RawGraphNode {
    *  length. What actually reads on screen is the ratio of node size to node spacing, so a
    *  radius fixed in absolute units looks right at one layout scale and lost at every other. */
   rw: number
+  hx?: number
+  hy?: number
+  hz?: number
   /** Set by d3-force at simulation start — this node's position in the simulated array. Not part
    *  of the API payload; it exists because the force library puts it there. */
   index?: number
@@ -49,9 +52,12 @@ export interface GraphLink {
   type: string
 }
 
+/** A graph with the mode it was laid out for and the name of the shelf that remembers where its nodes settled. */
 export interface GraphData {
   nodes: GraphNode[]
   links: GraphLink[]
+  dimensions: 2 | 3
+  shelf: string
 }
 
 /** One ranked search hit. */

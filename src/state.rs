@@ -10,11 +10,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use neo4rs::Graph;
-use tokio::sync::RwLock;
+use tokio::sync::{OwnedMutexGuard, RwLock};
 
 use crate::embed::{self, EmbedOptions};
 use crate::graph::{self, FetchOptions, GraphData};
-use crate::layout::LayoutOptions;
+use crate::layout::{LayoutOptions, Layouts, SEED_STEP};
 use crate::search::SearchOptions;
 
 /// Where the graph comes from. The fixture arm exists so benchmarks and CI can drive the whole
@@ -42,24 +42,103 @@ impl Source {
     }
 }
 
-/// Fetch a graph and lay it out.
-///
-/// The layout is CPU-bound for seconds at 25k nodes, so it runs on the blocking pool — leaving
-/// it on an async worker would stall every other request on this runtime for its duration.
+const FETCH_LIMIT: Duration = Duration::from_secs(300);
+
+/// A laid-out graph, when its fetch began and when it was ready.
+pub struct Snapshot {
+    fetched: Instant,
+    built: Instant,
+    data: Arc<GraphData>,
+}
+
+/// Fetches the graph, lays it out and caches it, in a task that ends even when nobody waits for it.
 async fn build_graph(
-    source: &Source,
-    fetch_opts: &FetchOptions,
-    layout_opts: LayoutOptions,
+    state: &Arc<AppState>,
     dimensions: u8,
-) -> Result<GraphData> {
-    let mut data = source.fetch(fetch_opts).await?;
-    let data = tokio::task::spawn_blocking(move || {
-        data.apply_layout(&layout_opts, dimensions);
-        data
+    renew: bool,
+    layouts: OwnedMutexGuard<Layouts>,
+) -> Result<Arc<GraphData>> {
+    let state = Arc::clone(state);
+    tokio::spawn(async move { build_locked(&state, dimensions, renew, layouts).await })
+        .await
+        .context("build task panicked")?
+}
+
+/// Does the work of [`build_graph`] while it holds the layouts, which allows one build at a time.
+async fn build_locked(
+    state: &Arc<AppState>,
+    dimensions: u8,
+    renew: bool,
+    mut layouts: OwnedMutexGuard<Layouts>,
+) -> Result<Arc<GraphData>> {
+    let fetched = Instant::now();
+    let found = tokio::time::timeout(FETCH_LIMIT, state.source.fetch(&state.opts))
+        .await
+        .context("the graph fetch took too long")
+        .flatten();
+    if renew && found.is_err() {
+        layouts.note_failure();
+    }
+    let mut data = found?;
+    let mut opts = state.layout;
+    let (data, mut layouts) = tokio::task::spawn_blocking(move || {
+        let mut previous = layouts.get(dimensions);
+        if renew {
+            if let Some(kept) = previous.take() {
+                opts.seed = kept.seed.wrapping_add(SEED_STEP);
+            }
+        }
+        let kept = data.apply_layout(&opts, dimensions, previous);
+        if !data.nodes.is_empty() {
+            layouts.keep(dimensions, kept);
+        }
+        (Arc::new(data), layouts)
     })
     .await
     .context("layout task panicked")?;
+
+    let snapshot = Snapshot {
+        fetched,
+        built: Instant::now(),
+        data: Arc::clone(&data),
+    };
+    state.cache.write().await.insert(dimensions, snapshot);
+    if renew {
+        layouts.start_rest(dimensions, fetched.elapsed());
+    }
+    spawn_embed(state, Arc::clone(&data));
     Ok(data)
+}
+
+/// Returns the cached graph, whatever its age.
+async fn last_graph(state: &AppState, dimensions: u8) -> Option<Arc<GraphData>> {
+    let cache = state.cache.read().await;
+    cache.get(&dimensions).map(|s| Arc::clone(&s.data))
+}
+
+/// Lays the graph out from scratch for everyone who asked by now, who also share a failure, or returns how long that has to wait.
+pub async fn new_layout(
+    state: &Arc<AppState>,
+    dimensions: u8,
+) -> Result<Option<Arc<GraphData>>, Duration> {
+    let asked = Instant::now();
+    let layouts = Arc::clone(&state.layouts).lock_owned().await;
+    if layouts.renewed_since(dimensions, asked) {
+        return Ok(last_graph(state, dimensions).await);
+    }
+    if layouts.failed_since(asked) {
+        return Ok(None);
+    }
+    if let Some(left) = layouts.rest() {
+        return Err(left);
+    }
+    match build_graph(state, dimensions, true, layouts).await {
+        Ok(data) => Ok(Some(data)),
+        Err(e) => {
+            tracing::error!(error = ?e, "new layout failed");
+            Ok(None)
+        }
+    }
 }
 
 /// Per-node embedding vectors for the whole cached graph. `None` in a slot means that node was
@@ -79,7 +158,8 @@ pub struct AppState {
     /// One snapshot per dimensionality (2D / 3D). They are different layouts of the same graph,
     /// so the 3D one is only ever computed if a client actually asks for it — a deployment that
     /// never leaves 2D never pays for it.
-    pub cache: RwLock<HashMap<u8, (Instant, Arc<GraphData>)>>,
+    pub cache: RwLock<HashMap<u8, Snapshot>>,
+    pub layouts: Arc<tokio::sync::Mutex<Layouts>>,
     pub ttl: Duration,
     /// Dimensionalities with a refresh in flight, so a burst of requests arriving after the TTL
     /// lapses triggers **one** recompute each rather than one per request.
@@ -99,12 +179,13 @@ pub async fn cached_graph(
     force: bool,
     dimensions: u8,
 ) -> Option<Arc<GraphData>> {
+    let asked = Instant::now();
     if !force {
         let cached = {
             let guard = state.cache.read().await;
             guard
                 .get(&dimensions)
-                .map(|(at, data)| (*at, Arc::clone(data)))
+                .map(|s| (s.built, Arc::clone(&s.data)))
         };
         if let Some((at, data)) = cached {
             if at.elapsed() < state.ttl {
@@ -120,26 +201,23 @@ pub async fn cached_graph(
     }
 
     // Cold start (or an explicit ?refresh=1): there is nothing to serve but the real thing.
-    match build_graph(&state.source, &state.opts, state.layout, dimensions).await {
-        Ok(data) => {
-            let data = Arc::new(data);
-            state
-                .cache
-                .write()
-                .await
-                .insert(dimensions, (Instant::now(), Arc::clone(&data)));
-            spawn_embed(state, Arc::clone(&data));
-            Some(data)
-        }
+    let layouts = Arc::clone(&state.layouts).lock_owned().await;
+    let meanwhile = {
+        let cache = state.cache.read().await;
+        cache
+            .get(&dimensions)
+            .filter(|s| !force || s.fetched > asked)
+            .map(|s| Arc::clone(&s.data))
+    };
+    if meanwhile.is_some() {
+        return meanwhile;
+    }
+    match build_graph(state, dimensions, false, layouts).await {
+        Ok(data) => Some(data),
         Err(e) => {
             tracing::error!(error = ?e, "graph build failed");
             // Stale-if-error: serve the last good snapshot rather than a hard failure.
-            state
-                .cache
-                .read()
-                .await
-                .get(&dimensions)
-                .map(|(_, data)| Arc::clone(data))
+            last_graph(state, dimensions).await
         }
     }
 }
@@ -180,20 +258,19 @@ fn spawn_refresh(state: &Arc<AppState>, dimensions: u8) {
 
     let state = Arc::clone(state);
     tokio::spawn(async move {
-        match build_graph(&state.source, &state.opts, state.layout, dimensions).await {
-            Ok(data) => {
-                let data = Arc::new(data);
-                state
-                    .cache
-                    .write()
-                    .await
-                    .insert(dimensions, (Instant::now(), Arc::clone(&data)));
-                spawn_embed(&state, data);
-                tracing::info!(dimensions, "background graph refresh complete");
+        let asked = Instant::now();
+        let layouts = Arc::clone(&state.layouts).lock_owned().await;
+        let replaced = {
+            let cache = state.cache.read().await;
+            cache.get(&dimensions).is_some_and(|s| s.fetched > asked)
+        };
+        if !replaced {
+            match build_graph(&state, dimensions, false, layouts).await {
+                Ok(_) => tracing::info!(dimensions, "background graph refresh complete"),
+                Err(e) => {
+                    tracing::error!(error = ?e, dimensions, "background graph refresh failed");
+                }
             }
-            // The stale snapshot stays in the cache and keeps being served; the next expiry
-            // will try again.
-            Err(e) => tracing::error!(error = ?e, dimensions, "background graph refresh failed"),
         }
         if let Ok(mut inflight) = state.refreshing.lock() {
             inflight.remove(&dimensions);
