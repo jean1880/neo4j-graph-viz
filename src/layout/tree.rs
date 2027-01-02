@@ -5,6 +5,7 @@ const PARTS: usize = 8;
 const GRAIN: usize = 4096;
 const BLOCK: usize = 32_768;
 const LEAF: f32 = -1.0;
+const HEAVIEST: usize = 1 << 24;
 
 /// A body and its number in the caller's list.
 #[derive(Clone, Copy)]
@@ -106,7 +107,7 @@ impl<const D: usize> Cell<D> {
         let sum = counted
             .iter()
             .fold([0.0; D], |sum, body| each(sum, body.at, |a, b| a + b));
-        let mass = counted.len() as f32;
+        let mass = counted.len().min(HEAVIEST) as f32;
         Self {
             centre: sum.map(|c| c / mass),
             mass,
@@ -188,7 +189,7 @@ impl<const D: usize> Tree<D> {
         while let Some(cell) = self.cells.get(next) {
             let apart = each(at, cell.centre, |a, b| a - b);
             let dist2 = apart.iter().fold(0.0, |sum, c| sum + c * c);
-            if cell.reach < theta * theta * dist2 {
+            if cell.reach == LEAF || cell.reach < theta * theta * dist2 {
                 if dist2 > 1e-9 {
                     let push = cell.mass * k2 / dist2;
                     force = each(force, apart, |f, a| f + a * push);
@@ -391,6 +392,34 @@ mod tests {
     fn crowds_and_shared_places_never_change() {
         assert_eq!(fingerprint(&crowded::<2>(50_000)), 2_771_451_355);
         assert_eq!(fingerprint(&crowded::<3>(50_000)), 2_890_269_752);
+    }
+
+    #[test]
+    fn a_single_body_pushes_even_when_the_distance_overflows() {
+        let flat = [[f32::MAX, 0.0], [-f32::MAX, 0.0]];
+        let deep = [[f32::MAX, 0.0, 0.0], [-f32::MAX, 0.0, 0.0]];
+        assert!(tree(&flat).repulsion(flat[0], 1.0, 0.0)[0].is_nan());
+        assert!(tree(&deep).repulsion(deep[0], 1.0, 0.0)[0].is_nan());
+    }
+
+    #[test]
+    fn single_bodies_push_without_a_usable_opening_angle() {
+        let pair = [[1.0, 0.0], [-1.0, 0.0]];
+        assert_eq!(tree(&pair).repulsion(pair[0], 1.0, f32::NAN), [0.5, 0.0]);
+    }
+
+    #[test]
+    fn the_mass_of_a_cell_stops_growing_where_adding_one_is_lost() {
+        let bodies = vec![
+            Body {
+                at: [1.0; 2],
+                index: 0
+            };
+            HEAVIEST + 3
+        ];
+        let cell = Cell::over(&Space::around(&[[1.0; 2]]), &bodies);
+        assert_eq!(cell.mass, 16_777_216.0);
+        assert_eq!(cell.centre, [1.0; 2]);
     }
 
     #[test]

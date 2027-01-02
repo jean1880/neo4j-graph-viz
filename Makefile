@@ -80,8 +80,6 @@ bench:
 	./target/release/neo4j-graph-viz
 
 ## bench-layout: time the server layout of a synthetic graph, without a server
-##        e.g. make bench-layout BENCH_NODES=1000000 BENCH_ITERATIONS=300 BENCH_DIMS=3
-##        RAYON_NUM_THREADS=4 in front limits the threads; the fingerprint must not change
 BENCH_ITERATIONS ?= 300
 BENCH_DIMS       ?= 2
 bench-layout:

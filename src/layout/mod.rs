@@ -5,7 +5,7 @@
 //! time. Here it runs once per cache fill, natively, across every core — and the client renders
 //! an already-settled graph.
 //!
-//! The algorithm is Fruchterman–Reingold with a Barnes–Hut tree for the repulsive term,
+//! The algorithm is Fruchterman–Reingold with a Barnes–Hut quadtree for the repulsive term,
 //! which is what takes it from O(n²) to O(n log n) — the difference between tractable and not at
 //! this size.
 //!
