@@ -676,11 +676,12 @@ async function steady(_, { nodes, added, dimensions }) {
     })
   const links = (count) =>
     Array.from({ length: count * 3 }, (_, e) => ({ source: `${e % count}`, target: `${graph.links[e * 2 + 1] % nodes}` }))
+  const whole = (loaded) => ({ nodes: loaded, links: links(loaded.length), dimensions, shelf })
   const settle = async (loaded) => {
     await page.openShelf(shelf, loaded)
     await new Promise((resolve) => {
       const simulation = createSimulation({ onTick() {}, onEnd: resolve }, (end) => end)
-      simulation.start(loaded, links(loaded.length), dimensions, graph.dist)
+      simulation.start(whole(loaded), graph.dist)
     })
     return loaded
   }
@@ -688,7 +689,7 @@ async function steady(_, { nodes, added, dimensions }) {
   await new Promise((resolve) => setTimeout(resolve, 200))
   const fresh = load(nodes + added)
   await later.openShelf(shelf, fresh)
-  const plan = later.planSettle(fresh, dimensions, later.forcesOf(DEFAULT_SETTINGS[dimensions]))
+  const plan = later.planSettle(whole(fresh), later.forcesOf(DEFAULT_SETTINGS[dimensions]))
   const after = await settle(load(nodes + added))
   const farthest = (at) => Math.max(...before.map(({ x, y, z }, i) => Math.hypot(...[x, y, z].map((c, axis) => c - at(i)[axis]))))
   return {

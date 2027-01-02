@@ -84,16 +84,28 @@ async function load(name, dimensions, shelf, change = (graph) => graph) {
   }
   await openShelf(shelf, nodes)
   const { baseEdgeScale } = buildBuffers(nodes, links, linkEnd, dimensions, 1)
-  return { nodes, links, dimensions, dist: baseEdgeScale }
+  return { nodes, links, dimensions, shelf, dist: baseEdgeScale }
 }
 
 /** Settles a graph from where its nodes are and returns the positions by id. */
-async function settle({ nodes, links, dimensions, dist }, settings = DEFAULT_SETTINGS[dimensions]) {
+async function settle({ dist, ...graph }, settings = DEFAULT_SETTINGS[graph.dimensions]) {
   await new Promise((resolve) => {
     const simulation = createSimulation({ onTick() {}, onEnd: resolve }, linkEnd)
-    simulation.start(nodes, links, dimensions, dist, settings)
+    simulation.start(graph, dist, settings)
   })
-  return new Map(nodes.map(({ id, x, y, z }) => [id, [x, y, z]]))
+  return new Map(graph.nodes.map(({ id, x, y, z }) => [id, [x, y, z]]))
+}
+
+/** Starts to settle a graph and stops at once. */
+function interrupt({ dist, ...graph }) {
+  const simulation = createSimulation({ onTick() {}, onEnd() {} }, linkEnd)
+  simulation.start(graph, dist)
+  simulation.stop()
+}
+
+/** Returns how many nodes the last settle kept in place. */
+function kept() {
+  return messages.at(-1).anchors?.fixed.reduce((sum, mark) => sum + mark, 0) ?? 0
 }
 
 /** Returns the distance between two positions. */
@@ -148,12 +160,13 @@ for (const dimensions of [2, 3]) {
 
   test(`known nodes are in place at once, also with reduced motion, in ${dimensions}D`, async () => {
     const before = await settle(await load('before', dimensions, `once${dimensions}`))
-    const { nodes, links, dist } = await load('after', dimensions, `once${dimensions}`)
+    const { dist, ...graph } = await load('after', dimensions, `once${dimensions}`)
+    const { nodes } = graph
     const places = () => new Map(nodes.map(({ id, x, y, z }) => [id, [x, y, z]]))
     const shown = []
     await new Promise((resolve) => {
       const simulation = createSimulation({ onTick: () => shown.push(places()), onEnd: resolve }, linkEnd)
-      simulation.start(nodes, links, dimensions, dist)
+      simulation.start(graph, dist)
       assert.equal(shown.length, 1)
     })
     assert.equal(shown.length, 1)
@@ -257,6 +270,51 @@ test('the arrangement of a search result is not remembered', async () => {
   searchResult.value = null
   for (const node of graph.nodes) Object.assign(node, { x: node.hx, y: node.hy, z: node.hz })
   assert.equal(moved(before, await settle(graph)), 0)
+})
+
+test('a graph that is mostly new is laid out whole, also when that is interrupted', async () => {
+  const few = (graph) => ({ ...graph, nodes: graph.nodes.slice(0, 400), links: [] })
+  await settle(few(await load('before', 2, 'mostly new')))
+  const graph = await load('before', 2, 'mostly new')
+  interrupt(graph)
+  assert.equal(kept(), 0)
+  await settle(graph)
+  assert.equal(kept(), 0)
+})
+
+test('nodes that were hidden during the first settle find room among the others, however many they are', async () => {
+  const graph = await load('before', 2, 'hidden at first')
+  const before = await settle({ ...graph, nodes: graph.nodes.slice(0, 400) })
+  const now = await settle(graph)
+  assert.deepEqual([kept(), moved(before, now)], [400, 0])
+})
+
+test('a stored past does not replace what settled while it was read', async () => {
+  await settle(await load('before', 2, 'past'))
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  const past = stored.get('past')
+  const graph = await load('before', 2, 'overtaken')
+  stored.set('overtaken', { ...past, numbers: past.numbers.map((at, k) => (k % 6 < 3 ? at : at + 500)) })
+  readingMs = 800
+  try {
+    const reading = load('before', 2, 'overtaken')
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const now = await settle(graph)
+    assert.equal(moved(now, await settle(await reading)), 0)
+  } finally {
+    readingMs = 0
+  }
+})
+
+test('a result is remembered for its own graph after another one was opened', async () => {
+  const flat = await load('before', 2, 'own 2D')
+  await settle(await load('before', 3, 'own 3D'))
+  const before = await settle(flat)
+  const deep = await settle(await load('before', 3, 'own 3D'))
+  assert.equal(kept(), 1000)
+  assert.ok([...deep.values()].some(([, , z]) => z !== 0))
+  assert.equal(moved(before, await settle(await load('before', 2, 'own 2D'))), 0)
+  assert.equal(kept(), 1000)
 })
 
 test('a whole new layout is settled from scratch', async () => {

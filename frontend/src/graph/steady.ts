@@ -1,4 +1,4 @@
-import type { GraphNode } from '../types'
+import type { GraphData, GraphNode } from '../types'
 import type { Anchors } from './around'
 import type { LayoutSettings } from './settings'
 
@@ -23,17 +23,12 @@ const PATIENCE_MS = 1000
 
 const shelves = new Map<string, Shelf>()
 const overdue = new Map<string, Promise<boolean>>()
-let open = ''
+const begun = new WeakSet<GraphNode>()
 
 /** Names the forces that shaped a layout, so that positions from other forces are not mixed in. */
 export function forcesOf(settings: LayoutSettings): string {
   const { nodeSize, linkDistance, repel, linkForce, centreForce } = settings
   return [nodeSize, linkDistance, repel, linkForce, centreForce].join(' ')
-}
-
-/** Tells whether a node is where the server put it. */
-function atHome(node: GraphNode): boolean {
-  return node.x === node.hx && node.y === node.hy && (node.z ?? 0) === node.hz
 }
 
 /** Tells whether slot `i` of a shelf was filled while the server had the node where it has it now. */
@@ -55,8 +50,8 @@ function pick(shelf: Shelf, keep: (id: string, i: number) => boolean): Shelf {
 
 /** Opens the shelf called `name` for a graph that just arrived, and drops what no longer applies to it. */
 export async function openShelf(name: string, nodes: GraphNode[]): Promise<void> {
-  const shelf = shelves.get(name) ?? (await readShelf(name))
-  open = name
+  const stored = shelves.has(name) ? null : await readShelf(name)
+  const shelf = shelves.get(name) ?? stored
   if (!shelf) return
   const byId = new Map(nodes.map((node) => [node.id, node]))
   shelves.set(
@@ -68,48 +63,48 @@ export async function openShelf(name: string, nodes: GraphNode[]): Promise<void>
   )
 }
 
-/** Returns where each node starts, and which of them stay because the user has seen them there. */
-export function planSettle(nodes: GraphNode[], dimensions: 2 | 3, forces: string | null): Plan {
+/** Returns where each node starts, and which of them stay because the user has seen them there; a graph that is mostly new on its first settle is laid out whole. */
+export function planSettle({ nodes, dimensions, shelf: name }: GraphData, forces: string | null): Plan {
+  const flat = dimensions === 2
   const positions = new Float32Array(nodes.length * 3)
-  nodes.forEach((node, i) => {
-    positions[i * 3] = node.x
-    positions[i * 3 + 1] = node.y
-    positions[i * 3 + 2] = dimensions === 3 ? (node.z ?? 0) : 0
-  })
-  const shelf = shelves.get(open)
+  nodes.forEach(({ x, y, z = 0 }, i) => positions.set([x, y, flat ? 0 : z], i * 3))
+  if (forces === null) return { positions, anchors: null }
+
+  const arrived = !nodes.some((node) => begun.has(node))
+  for (const node of nodes) begun.add(node)
+  const shelf = shelves.get(name)
   if (!shelf || shelf.forces !== forces) return { positions, anchors: null }
 
   const slots = new Map(shelf.ids.map((id, i) => [id, i]))
   const fixed = new Uint8Array(nodes.length)
-  let home = 0
+  const homes = new Float32Array(nodes.length * 3)
+  const places = positions.slice()
   let known = 0
   nodes.forEach((node, i) => {
-    if (!atHome(node)) return
-    home++
-    const slot = slots.get(node.id)
+    const { id, x, y, z = 0, hx = x, hy = y, hz = z } = node
+    homes.set([hx, hy, flat ? 0 : hz], i * 3)
+    const slot = slots.get(id)
     if (slot === undefined || !sameHome(shelf, slot, node)) return
     known++
     fixed[i] = 1
-  })
-  const arrived = home === nodes.length
-  if (known === 0 || (arrived && known < LEAST_KNOWN * nodes.length)) return { positions, anchors: null }
-
-  const homes = positions.slice()
-  nodes.forEach((node, i) => {
-    const slot = slots.get(node.id)
-    if (!fixed[i] || slot === undefined) return
     const at = slot * STRIDE + 3
-    positions.set(shelf.numbers.subarray(at, at + 3), i * 3)
+    places.set(shelf.numbers.subarray(at, at + 3), i * 3)
   })
-  return { positions, anchors: arrived ? { fixed, homes } : null }
+  if (arrived && known < LEAST_KNOWN * nodes.length) {
+    const ids = new Set(nodes.map((node) => node.id))
+    shelves.set(name, pick(shelf, (id) => !ids.has(id)))
+    known = 0
+  }
+  if (known === 0) return { positions, anchors: null }
+  return { positions: places, anchors: { fixed, homes } }
 }
 
-/** Remembers where a settle left the nodes. */
-export function shelve(nodes: GraphNode[], forces: string): void {
-  if (!open || nodes.some((node) => node.hx === undefined)) return
+/** Remembers where a settle under these forces left the nodes of a graph. */
+export function shelve({ nodes, shelf: name }: GraphData, forces: string): void {
+  if (nodes.some((node) => node.hx === undefined)) return
   const ids = nodes.map((node) => node.id)
   const settled = new Set(ids)
-  const old = shelves.get(open)
+  const old = shelves.get(name)
   const others = old?.forces === forces ? pick(old, (id) => !settled.has(id)) : null
   const numbers = new Float32Array((ids.length + (others?.ids.length ?? 0)) * STRIDE)
   nodes.forEach((node, i) => {
@@ -118,8 +113,8 @@ export function shelve(nodes: GraphNode[], forces: string): void {
   })
   if (others) numbers.set(others.numbers, ids.length * STRIDE)
   const shelf = { forces, ids: ids.concat(others?.ids ?? []), numbers }
-  shelves.set(open, shelf)
-  void writeShelf(open, shelf)
+  shelves.set(name, shelf)
+  void writeShelf(name, shelf)
 }
 
 /** Opens the browser's database, or returns null where there is none. */

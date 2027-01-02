@@ -3,7 +3,7 @@ import { apiFetch, apiUrl } from '../api'
 import { decodeGraph, readGraph } from '../graph/binary'
 import { openShelf } from '../graph/steady'
 import { searchVisible } from './useSearch'
-import { dimensions } from './useViewMode'
+import { dimensions, type Dimensions } from './useViewMode'
 import type {
   GraphData,
   GraphLink,
@@ -19,7 +19,10 @@ import type {
 // reactivity would wrap every one of them in a proxy for no benefit — the renderer reads them
 // into typed arrays and never mutates them. The graph is only ever replaced wholesale, so
 // identity reactivity is all that is needed.
-const data = shallowRef<GraphData>(markRaw({ nodes: [], links: [] }))
+const data = shallowRef<GraphData>(
+  markRaw({ nodes: [], links: [], dimensions: dimensions.value, shelf: '' }),
+)
+let request: { dims: Dimensions; cancel: AbortController } | null = null
 const loading = ref(false)
 const error = ref<string | null>(null)
 const hidden = ref<Set<string>>(new Set())
@@ -191,23 +194,23 @@ function reconcileFocus() {
 watch(searchVisible, () => reconcileFocus())
 
 export function useGraph() {
-  /**
-   * Fetch the graph. `refresh` bypasses the server's cache (`?refresh=1`) — without it a
-   * reload just re-reads the same cached payload, so there would be no way to see new data
-   * until the server TTL expired. `newLayout` has the server lay everything out again.
-   */
+  /** Fetches the graph for the chosen mode, past the server's cache with `refresh` and laid out again with `newLayout`; a request for the other mode is dropped, and one for this mode is left to finish. */
   async function load(opts: { refresh?: boolean; newLayout?: boolean } = {}) {
-    if (loading.value) return
+    const dims = dimensions.value
+    if (request?.dims === dims) return
+    request?.cancel.abort()
+    const mine = { dims, cancel: new AbortController() }
+    request = mine
     loading.value = true
     error.value = null
     try {
       const t0 = performance.now()
       // The backend lays out per dimensionality — a 3D layout is a genuinely different
       // computation, not a projection — so the mode is part of the request.
-      const params: Record<string, string> = { dims: String(dimensions.value), format: 'binary' }
+      const params: Record<string, string> = { dims: String(dims), format: 'binary' }
       if (opts.refresh) params.refresh = '1'
       if (opts.newLayout) params.layout = 'new'
-      const res = await apiFetch('api/graph', params)
+      const res = await apiFetch('api/graph', params, { signal: mine.cancel.signal })
       if (res.status === 429) {
         throw new Error(`the last new layout is too recent, try again in ${res.headers.get('retry-after') ?? 'a few'} s`)
       }
@@ -230,10 +233,12 @@ export function useGraph() {
         n.hy = n.y
         n.hz = n.z
       }
-      await openShelf(apiUrl('api/graph', { dims: params.dims }), nodes)
+      const shelf = apiUrl('api/graph', { dims: params.dims })
+      await openShelf(shelf, nodes)
+      if (request !== mine || dims !== dimensions.value) return
       const t3 = performance.now()
 
-      data.value = markRaw({ nodes, links: parsed.links })
+      data.value = markRaw({ nodes, links: parsed.links, dimensions: dims, shelf })
 
       // Ensure selectedGroup is valid for the loaded data
       const groups = availableGroups.value
@@ -259,9 +264,12 @@ export function useGraph() {
       console.info('[graph] load', { ...perf.value })
       reconcileFocus()
     } catch (e) {
-      error.value = e instanceof Error ? e.message : String(e)
+      if (request === mine) error.value = e instanceof Error ? e.message : String(e)
     } finally {
-      loading.value = false
+      if (request === mine) {
+        request = null
+        loading.value = false
+      }
     }
   }
 

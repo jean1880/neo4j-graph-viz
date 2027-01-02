@@ -1,4 +1,4 @@
-import type { GraphLink, GraphNode } from '../types'
+import type { GraphData, GraphNode } from '../types'
 import { searchVisible } from '../composables/useSearch'
 import { DEFAULT_SETTINGS, type LayoutSettings } from './settings'
 import { forcesOf, planSettle, shelve } from './steady'
@@ -36,17 +36,7 @@ export interface SimulationCallbacks {
 }
 
 export interface SimulationHandle {
-  /** Start (or restart) over the given nodes and links, in 2 or 3 dimensions. Fewer than two
-   *  nodes is a no-op. */
-  start: (
-    nodes: GraphNode[],
-    links: GraphLink[],
-    dimensions: 2 | 3,
-    /** Length scale to hold the forces in equilibrium with — the server layout's median edge. */
-    dist: number,
-    /** The user's force sliders for this mode. */
-    settings?: LayoutSettings,
-  ) => void
+  start: (graph: GraphData, dist: number, settings?: LayoutSettings) => void
   stop: () => void
   /** Release the worker. After this the handle is dead. */
   dispose: () => void
@@ -55,6 +45,12 @@ export interface SimulationHandle {
 
 /** Positions from the worker, with the number of the run they belong to. */
 type WorkerMessage = { type: 'tick' | 'end'; run: number; positions: Float32Array }
+
+/** A settle under way: its graph, and the name of its forces unless the result is not to be remembered. */
+interface Run {
+  graph: GraphData
+  forces: string | null
+}
 
 /** Resolve a link end to a node id — links may carry either the id or the node itself. */
 type LinkEnd = (end: string | GraphNode) => string
@@ -65,16 +61,14 @@ export function createSimulation(
 ): SimulationHandle {
   const worker = new Worker(new URL('./layout.worker.ts', import.meta.url), { type: 'module' })
   let running = false
-  /** The node array the in-flight run belongs to. A late message from a superseded run would
-   *  otherwise write positions into whatever graph is loaded now. */
-  let active: GraphNode[] | null = null
+  let active: Run | null = null
   let current = 0
-  let forces: string | null = null
 
   worker.onmessage = (e: MessageEvent<WorkerMessage>) => {
     const { type, run, positions } = e.data
-    const nodes = active
-    if (!nodes || run !== current) return
+    if (!active || run !== current) return
+    const { graph, forces } = active
+    const { nodes } = graph
     const n = Math.min(nodes.length, positions.length / 3)
     for (let i = 0; i < n; i++) {
       nodes[i].x = positions[i * 3]
@@ -84,7 +78,7 @@ export function createSimulation(
     if (type === 'end') {
       running = false
       active = null
-      if (forces !== null) shelve(nodes, forces)
+      if (forces !== null) shelve(graph, forces)
       cb.onEnd()
     } else {
       cb.onTick()
@@ -98,13 +92,13 @@ export function createSimulation(
     active = null
   }
 
+  /** Starts a settle, or starts again, in the mode the graph was laid out for; the forces keep to `dist`, the usual link length of the server's layout. */
   function start(
-    nodes: GraphNode[],
-    links: GraphLink[],
-    dimensions: 2 | 3 = 2,
-    dist = 30,
-    settings: LayoutSettings = DEFAULT_SETTINGS[dimensions],
+    graph: GraphData,
+    dist: number,
+    settings: LayoutSettings = DEFAULT_SETTINGS[graph.dimensions],
   ) {
+    const { nodes, links, dimensions } = graph
     stop()
     if (nodes.length < 2) return
 
@@ -117,8 +111,8 @@ export function createSimulation(
       radii[i] = node.rw * 1.1
     }
     const searching = searchVisible.value !== null
-    forces = searching ? null : forcesOf(settings)
-    const { positions, anchors } = planSettle(nodes, dimensions, forces)
+    const forces = searching ? null : forcesOf(settings)
+    const { positions, anchors } = planSettle(graph, forces)
 
     // Index pairs, so no string crosses the boundary and the worker needs no id map.
     const pairs = new Int32Array(links.length * 2)
@@ -133,7 +127,7 @@ export function createSimulation(
     }
     const links2 = pairs.subarray(0, m * 2)
 
-    active = nodes
+    active = { graph, forces }
     running = true
     current++
 

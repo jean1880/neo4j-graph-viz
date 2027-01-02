@@ -52,9 +52,12 @@ export interface GraphLink {
   type: string
 }
 
+/** A graph with the mode it was laid out for and the name of the shelf that remembers where its nodes settled. */
 export interface GraphData {
   nodes: GraphNode[]
   links: GraphLink[]
+  dimensions: 2 | 3
+  shelf: string
 }
 
 /** One ranked search hit. */

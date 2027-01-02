@@ -101,8 +101,8 @@ make smoke URL=https://…     # smoke-test a deployed instance
 so a warning is a build failure. `make verify` is the stronger check: it proves the *container*
 works, which `gate` cannot.
 
-The layout test drives an installed Chrome or Chromium (or `CHROME_PATH`), headless and with software
-WebGPU. Without one it reports itself as skipped, so read the output before trusting a green run.
+The layout and viewer tests drive an installed Chrome or Chromium (or `CHROME_PATH`), headless and with
+software WebGPU. Without one they report themselves as skipped, so read the output before trusting a green run.
 
 Two Makefile conventions worth not breaking:
 
@@ -145,6 +145,8 @@ Run the image with the environment injected by your orchestrator. The container 
   So the page remembers where each node settled (`frontend/src/graph/steady.ts`, in memory and IndexedDB,
   valid only while the server still has the node in the same place) and settles only the new ones, in the
   worker on the CPU. Only a graph without known nodes goes to the GPU; the choice is made before that starts.
+  Every restart of the settle (a hidden type, a refresh, a mode switch) keeps them pinned; only the force
+  sliders and a whole new layout may move them.
   Numbers are in `docs/perf-60k.md`.
 - **Graph builds run one at a time**, also when the caller leaves. `GET /api/graph?layout=new` lays
   everything out again with another seed, for every user. Requests that arrive meanwhile share the result;

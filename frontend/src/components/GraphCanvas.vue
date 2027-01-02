@@ -450,10 +450,14 @@ const sim = createSimulation(
   linkEnd,
 );
 
-/** Settle whatever is currently drawn. Only visible nodes take part — a removed node exerting
- *  force from off-screen would push the layout around for no visible reason. */
+/** Tells whether the graph on screen belongs to the chosen mode, and not to the one left while its successor loads. */
+function inMode(): boolean {
+  return data.value.dimensions === dimensions.value;
+}
+
+/** Settles the nodes that are drawn, unless their graph is about to be replaced by one for the other mode. */
 function settle() {
-  if (!buf) return;
+  if (!buf || !inMode()) return;
   const state = drawState();
   const activeNodes = state.nodes.filter((n) => isDrawn(state, n));
   const active = new Set(activeNodes.map((n) => n.id));
@@ -463,9 +467,7 @@ function settle() {
   // `baseEdgeScale`, never `edgeScale`: the forces must be scaled to the layout the server
   // produced, not to the one they themselves have already expanded.
   sim.start(
-    activeNodes,
-    activeLinks,
-    dimensions.value,
+    { ...data.value, nodes: activeNodes, links: activeLinks },
     buf.baseEdgeScale,
     settings.value,
   );
@@ -633,8 +635,6 @@ watch(data, () => {
 // crossed a node would be intolerable.
 watch([focusId, selectedId, hoveredId, term], restyleAndRender);
 
-// Hiding a label changes *which* nodes exert force, so the remainder re-settles — closing the
-// gaps left behind is exactly what the simulation should do.
 watch(hidden, () => {
   restyleAndRender();
   settle();
@@ -687,7 +687,7 @@ watch(
     settings.value.centreForce,
   ],
   () => {
-    if (!buf) return;
+    if (!buf || !inMode()) return;
     rescaleNodes(
       buf,
       data.value.nodes,

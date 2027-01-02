@@ -1,0 +1,343 @@
+import { createApp, nextTick } from 'vue'
+import { configureGraphApi } from '/src/api.ts'
+import GraphCanvas from '/src/components/GraphCanvas.vue'
+import { useGraph } from '/src/composables/useGraph.ts'
+import { useLayoutSettings } from '/src/composables/useLayoutSettings.ts'
+import { useSearch } from '/src/composables/useSearch.ts'
+import { useViewMode } from '/src/composables/useViewMode.ts'
+
+const QUIET_MS = 400
+const PATIENCE_MS = 60_000
+
+const graph = useGraph()
+const sliders = useLayoutSettings()
+const search = useSearch()
+const mode = useViewMode()
+
+const realFetch = window.fetch.bind(window)
+const RealWorker = window.Worker
+
+let version = 'before'
+let holdReplies = null
+let holdEnds = false
+let heldReplies = []
+let heldEnds = []
+let starts = []
+let latest = null
+let lastChange = 0
+let app = null
+
+/** Waits for a number of milliseconds. */
+function pause(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/** Waits until a condition holds. */
+async function until(what, holds) {
+  const from = performance.now()
+  while (!holds()) {
+    if (performance.now() - from > PATIENCE_MS) throw new Error(`waited too long for ${what}`)
+    await pause(5)
+  }
+}
+
+/** Answers graph and search requests from stored replies, graphs of one mode only when told to. */
+window.fetch = async (input, init) => {
+  const url = new URL(String(input), location.href)
+  if (url.pathname.endsWith('api/search')) {
+    const visible = graph.data.value.nodes.slice(0, 50).map(({ id }, i) => ({ id, x: i * 40, y: (i % 7) * 40 }))
+    return new Response(JSON.stringify({ query: 'x', matches: [], visible, truncated: false, semantic: false }))
+  }
+  if (!url.pathname.endsWith('api/graph')) return realFetch(input, init)
+  const dims = url.searchParams.get('dims')
+  const reply = await realFetch(`/tests/data/steady-${dims}d-${version}.bin`)
+  if (dims === String(holdReplies)) await new Promise((resolve) => heldReplies.push(resolve))
+  init?.signal?.throwIfAborted()
+  return reply
+}
+
+/** Passes messages on to the real worker, notes every start and keeps back results when told to. */
+window.Worker = class {
+  constructor(url, options) {
+    this.real = new RealWorker(url, options)
+    this.real.onmessage = (event) => {
+      const pass = () => {
+        lastChange = performance.now()
+        if (event.data.type === 'end' && event.data.run === latest?.run) latest.done = true
+        this.onmessage?.(event)
+      }
+      if (holdEnds && event.data.type === 'end') heldEnds.push(pass)
+      else pass()
+    }
+  }
+  postMessage(data, transfer) {
+    lastChange = performance.now()
+    if (data.type === 'start') {
+      const { dimensions, anchors, run, positions } = data
+      const fixed = anchors ? anchors.fixed.reduce((sum, mark) => sum + mark, 0) : 0
+      latest = { dimensions, fixed, nodes: positions.length / 3, run, done: false }
+      starts.push(latest)
+    } else if (latest) latest.done = true
+    this.real.postMessage(data, transfer)
+  }
+  terminate() {
+    this.real.terminate()
+  }
+}
+
+/** Waits until nothing is being loaded or settled any more. */
+async function rest() {
+  lastChange = performance.now()
+  await until('rest', () => {
+    const quiet = performance.now() - lastChange > QUIET_MS
+    return quiet && !graph.loading.value && (latest === null || latest.done)
+  })
+}
+
+/** Returns where every node is now, by id. */
+function places() {
+  return new Map(graph.data.value.nodes.map(({ id, x, y, z }) => [id, [x, y, z]]))
+}
+
+/** Returns the farthest that a node which is drawn now has moved from a place in an earlier picture. */
+function moved(before) {
+  const ways = graph.data.value.nodes
+    .filter((node) => before.has(node.id) && graph.visible(node))
+    .map((node) => Math.hypot(...[node.x, node.y, node.z].map((at, axis) => at - before.get(node.id)[axis])))
+  return ways.length > 0 ? Math.max(...ways) : NaN
+}
+
+/** Lets the replies through that were held back. */
+function releaseReplies() {
+  holdReplies = null
+  for (const pass of heldReplies.splice(0)) pass()
+}
+
+/** Lets the results through that were held back. */
+function releaseEnds() {
+  holdEnds = false
+  for (const pass of heldEnds.splice(0)) pass()
+}
+
+/** Shows the viewer's canvas in the page. */
+function mount() {
+  const element = document.createElement('div')
+  element.style.cssText = 'position:fixed;inset:0'
+  document.body.append(element)
+  app = createApp(GraphCanvas)
+  app.mount(element)
+}
+
+/** Takes the canvas off the page. */
+function unmount() {
+  app?.unmount()
+  app = null
+  document.body.replaceChildren()
+}
+
+/** Opens a canvas with a past of its own, lets the first graph settle and returns where its nodes ended up. */
+async function open(name) {
+  releaseReplies()
+  releaseEnds()
+  unmount()
+  await until('the last load', () => !graph.loading.value)
+  version = 'before'
+  mode.set(2)
+  sliders.reset()
+  graph.showAllLabels()
+  search.clearSearch()
+  configureGraphApi({ baseUrl: `/${name}` })
+  latest = null
+  mount()
+  void graph.load()
+  await until('a first graph', () => latest !== null && graph.data.value.nodes.length > 0)
+  await rest()
+  starts = []
+  return places()
+}
+
+/** Brings in the graph with more nodes and stops just before its settle ends. */
+async function interrupt() {
+  version = 'after'
+  holdEnds = true
+  starts = []
+  void graph.load({ refresh: true })
+  await until('new nodes on the way', () => heldEnds.length > 0 && starts.length > 0)
+}
+
+/** Switches the mode, and back once that has settled; the graph of the new mode arrives late. */
+async function switchMode() {
+  const before = await open('switch')
+  holdReplies = 3
+  mode.set(3)
+  await until('the request', () => heldReplies.length > 0)
+  await pause(300)
+  await rest0()
+  const early = starts.length
+  releaseReplies()
+  await rest()
+  const there = starts.map(({ dimensions }) => dimensions)
+  version = 'after'
+  mode.set(2)
+  await rest()
+  return { early, there, moved: moved(before), fixed: latest.fixed }
+}
+
+/** Waits until no settle is under way, whatever is being loaded. */
+async function rest0() {
+  await until('the settle', () => latest === null || latest.done)
+}
+
+/** Switches the mode right after a graph arrived and before its settle began. */
+async function switchOnArrival() {
+  const before = await open('arrival')
+  holdReplies = 3
+  const old = graph.data.value
+  void graph.load({ refresh: true })
+  await until('the graph', () => graph.data.value !== old)
+  mode.set(3)
+  await pause(300)
+  await rest0()
+  const early = starts.filter(({ dimensions }) => dimensions === 3).length
+  releaseReplies()
+  await rest()
+  mode.set(2)
+  await rest()
+  return { early, moved: moved(before) }
+}
+
+/** Switches the mode twice while the first reply is still on its way. */
+async function switchTwice() {
+  const before = await open('twice')
+  holdReplies = 3
+  mode.set(3)
+  await until('the request', () => heldReplies.length > 0)
+  mode.set(2)
+  await pause(300)
+  releaseReplies()
+  await rest()
+  return { moved: moved(before), flat: graph.data.value.nodes.every(({ z }) => z === 0), dimensions: latest.dimensions }
+}
+
+/** Switches the mode while new nodes settle, and back. */
+async function switchDuringSettle() {
+  const before = await open('midway')
+  await interrupt()
+  mode.set(3)
+  await nextTick()
+  releaseEnds()
+  await rest()
+  mode.set(2)
+  await rest()
+  return { moved: moved(before), fixed: latest.fixed }
+}
+
+/** Hides a type while new nodes settle, shows it again and hides another one when all is at rest. */
+async function hideDuringSettle() {
+  const before = await open('hide')
+  await interrupt()
+  graph.toggleLabel('Service')
+  await pause(100)
+  releaseEnds()
+  await rest()
+  const found = { hidden: moved(before) }
+  graph.toggleLabel('Service')
+  await rest()
+  found.shown = moved(before)
+  graph.toggleLabel('Host')
+  await rest()
+  graph.toggleLabel('Host')
+  await rest()
+  found.again = moved(before)
+  found.loose = starts.filter(({ fixed }) => fixed === 0).length
+  const now = places()
+  void graph.load({ refresh: true })
+  await rest()
+  return { ...found, later: moved(now), nodes: now.size }
+}
+
+/** Refreshes while new nodes settle. */
+async function refreshDuringSettle() {
+  const before = await open('refresh')
+  await interrupt()
+  const old = graph.data.value
+  void graph.load({ refresh: true })
+  await until('the graph', () => graph.data.value !== old)
+  await nextTick()
+  releaseEnds()
+  await rest()
+  return { moved: moved(before), fixed: latest.fixed, nodes: latest.nodes }
+}
+
+/** Searches while new nodes settle, and clears the search. */
+async function searchDuringSettle() {
+  const before = await open('search')
+  await interrupt()
+  search.query.value = 'x'
+  await until('the search', () => search.searchResult.value !== null)
+  await nextTick()
+  releaseEnds()
+  await rest()
+  search.clearSearch()
+  await rest()
+  return { moved: moved(before), fixed: latest.fixed }
+}
+
+/** Takes the canvas off the page and shows it again, as a host does when its user comes back. */
+async function comeBack() {
+  const before = await open('back')
+  unmount()
+  mount()
+  await rest()
+  const alone = moved(before)
+  void graph.load()
+  await rest()
+  return { alone, moved: moved(before), loose: starts.filter(({ fixed }) => fixed === 0).length }
+}
+
+/** Moves a slider while new nodes settle. */
+async function slideDuringSettle() {
+  const before = await open('slide')
+  await interrupt()
+  sliders.set('linkDistance', 2)
+  await pause(300)
+  releaseEnds()
+  await rest()
+  const wide = places()
+  const found = { moved: moved(before), fixed: latest.fixed }
+  void graph.load({ refresh: true })
+  await rest()
+  return { ...found, later: moved(wide) }
+}
+
+const SCENARIOS = {
+  switchMode,
+  switchOnArrival,
+  switchTwice,
+  switchDuringSettle,
+  hideDuringSettle,
+  refreshDuringSettle,
+  searchDuringSettle,
+  comeBack,
+  slideDuringSettle,
+}
+
+/** Plays the scenarios the test asks for and posts what each one found. */
+async function main() {
+  const post = (body) => realFetch('/result', { method: 'POST', body: JSON.stringify(body) })
+  const errors = []
+  window.addEventListener('error', ({ message }) => errors.push(message))
+  window.addEventListener('unhandledrejection', ({ reason }) => errors.push(String(reason)))
+  const results = {}
+  for (const name of await (await realFetch('/jobs')).json()) {
+    try {
+      results[name] = await SCENARIOS[name]()
+    } catch (err) {
+      results[name] = { error: String(err?.stack ?? err), starts, loadError: graph.error.value }
+    }
+  }
+  unmount()
+  await post({ results, errors })
+}
+
+main()
