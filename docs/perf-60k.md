@@ -336,9 +336,16 @@ nodes:
 once. Then only the new ones shift, in small steps, and the page can be used. With reduced motion there are
 no steps between the first picture and the last.
 
-The steps come at least 50 ms apart, and 10 ms more apart for every 1 000 nodes, because the page writes every
-position back into its node objects and draws everything again: about 0.9 s at 1 000 000 nodes. Sending each
-tick blocked the page there for 86 of 108 s. Now it is 10 of 87 s, a stall of about a second in every ten.
+The steps come at least 50 ms apart, or 10 ms for every 1 000 nodes where that is more, because the page writes
+every position back into its node objects and draws everything again: about 0.9 s at 1 000 000 nodes. Sending
+each tick blocked the page there for 86 of 108 s. Now it is 10 of 87 s, a stall of about a second in every ten.
+
+**What starts a settle again:** hiding or showing types, another table, the end of a search, a refresh and a
+change between 2D and 3D. Known nodes stay through all of them, also when new ones were still settling; those
+start again from their neighbours. Nodes that were hidden while the others settled for the first time count as
+new when they are shown. Only a force slider and a whole new layout move everything. A result is remembered
+under the mode and the forces it was settled with, and nothing settles while the graph of the other mode is on
+its way.
 
 **Reading the remembered places** of 1 000 000 nodes takes 92 to 215 ms, and of 60 000 nodes 6 to 13 ms. The
 page waits a second for them at most. Places that took longer are never overwritten.
