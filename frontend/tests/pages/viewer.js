@@ -1,6 +1,7 @@
 import { createApp, nextTick } from 'vue'
 import { configureGraphApi } from '/src/api.ts'
 import GraphCanvas from '/src/components/GraphCanvas.vue'
+import GraphViewer from '/src/components/GraphViewer.vue'
 import { useGraph } from '/src/composables/useGraph.ts'
 import { useLayoutSettings } from '/src/composables/useLayoutSettings.ts'
 import { useSearch } from '/src/composables/useSearch.ts'
@@ -9,6 +10,7 @@ import { camera, filmed, fits, judge, letGo, look } from './frames.js'
 
 const TWEEN_MS = 700
 const QUIET_MS = 400
+const SECOND_MS = 1100
 const PATIENCE_MS = 60_000
 
 const graph = useGraph()
@@ -44,7 +46,7 @@ async function until(what, holds) {
   }
 }
 
-/** Answers graph and search requests from stored replies, graphs of one mode only when told to. */
+/** Answers graph and search requests from stored replies, graphs of one mode only when told to, and refuses a new layout. */
 window.fetch = async (input, init) => {
   const url = new URL(String(input), location.href)
   if (url.pathname.endsWith('api/search')) {
@@ -56,6 +58,9 @@ window.fetch = async (input, init) => {
   const reply = await realFetch(`/tests/data/steady-${dims}d-${version}.bin`)
   if (dims === String(holdReplies)) await new Promise((resolve) => heldReplies.push(resolve))
   init?.signal?.throwIfAborted()
+  if (url.searchParams.get('layout') === 'new') {
+    return new Response(null, { status: 429, headers: { 'retry-after': '30' } })
+  }
   return twoTables ? splitReply(await reply.arrayBuffer()) : reply
 }
 
@@ -136,12 +141,12 @@ const style = document.createElement('style')
 style.textContent = '.absolute { position: absolute } .inset-0 { inset: 0 }'
 document.head.append(style)
 
-/** Shows the viewer's canvas in the page. */
-function mount() {
+/** Shows the viewer's canvas in the page, or the whole viewer. */
+function mount(component = GraphCanvas) {
   const element = document.createElement('div')
   element.style.cssText = 'position:fixed;inset:0'
   document.body.append(element)
-  app = createApp(GraphCanvas)
+  app = createApp(component)
   app.mount(element)
 }
 
@@ -356,10 +361,16 @@ async function slideDuringSettle() {
   return { ...found, later: moved(wide) }
 }
 
+/** Waits until a camera move has had its time and its last picture is drawn. */
+async function still() {
+  await pause(TWEEN_MS)
+  await new Promise((resolve) => requestAnimationFrame(resolve))
+}
+
 /** Waits until nothing settles any more and the camera has come to rest. */
 async function calm() {
   await rest()
-  await pause(TWEEN_MS)
+  await still()
 }
 
 /** Films the viewer until it is calm again after something was done to it. */
@@ -373,14 +384,15 @@ function film(act) {
 /** Refreshes with new nodes at the fitted view, and again from a view the user chose. */
 async function refreshInPlace(dims) {
   await open(`still${dims}`, { dims })
-  await pause(TWEEN_MS)
+  await still()
   const before = places()
+  const overview = camera()
   version = 'after'
-  const fitted = judge(await film(() => graph.load({ refresh: true })), before)
+  const fitted = judge(await film(() => graph.load({ refresh: true })), before, overview)
   look({ target: [40, -30, dims === 3 ? 20 : 0], zoom: 1.5, rotationX: 10, rotationOrbit: 70 })
   await calm()
   const pose = camera()
-  const chosen = judge(await film(() => graph.load({ refresh: true })), places())
+  const chosen = judge(await film(() => graph.load({ refresh: true })), places(), pose)
   return { fitted, chosen, kept: camera() === pose, nodes: graph.data.value.nodes.length }
 }
 
@@ -395,12 +407,12 @@ async function roundTrip() {
     mode.set(3)
     await until('the request', () => heldReplies.length > 0)
     graph.setHover([...flat.keys()][0])
-    await pause(TWEEN_MS)
+    await still()
     graph.setHover(null)
   })
   const arrived = (await film(releaseReplies)).filter(({ dimensions }) => dimensions === 3)
   const homes = new Map(graph.data.value.nodes.map(({ id, hx, hy, hz }) => [id, [hx, hy, hz]]))
-  const first = { waiting: judge(waiting, flat), fits: [fits(arrived[0], homes), fits(arrived.at(-1))] }
+  const first = { waiting: judge(waiting, flat, flatPose), fits: [fits(arrived[0], homes), fits(arrived.at(-1))] }
 
   look({ target: [10, 20, 30], zoom: 0.5, rotationX: 10, rotationOrbit: 70 })
   await calm()
@@ -409,7 +421,7 @@ async function roundTrip() {
   const visits = {}
   for (const [name, dims, spots, pose] of [['back', 2, flat, flatPose], ['again', 3, deep, deepPose]]) {
     const frames = (await film(() => mode.set(dims))).filter(({ dimensions }) => dimensions === dims)
-    visits[name] = { ...judge(frames, spots), kept: camera() === pose }
+    visits[name] = { ...judge(frames, spots, pose), kept: camera() === pose }
   }
   return { first, ...visits }
 }
@@ -425,9 +437,9 @@ async function unknownGraph() {
   const free = { changed: graph.data.value !== old, fits: fits(frames.at(-1)) }
   configureGraphApi({ baseUrl: '/stranger' })
   look({ target: [40, -30, 0], zoom: 1.5 }, { hold: true })
-  await pause(TWEEN_MS)
+  await still()
   const pose = camera()
-  const held = judge(await film(() => graph.load()), new Map())
+  const held = judge(await film(() => graph.load()), new Map(), pose)
   const kept = camera() === pose
   letGo()
   return { free, cameras: held.cameras, kept }
@@ -440,20 +452,21 @@ async function searchInPlace() {
   await until('the search', () => search.searchResult.value !== null)
   await calm()
   const spots = new Map([...places()].slice(0, 50))
+  const pose = camera()
   version = 'after'
-  const refreshed = judge(await film(() => graph.load({ refresh: true })), spots)
-  const cleared = judge(await film(() => search.clearSearch()), before)
-  return { refreshed, strayed: cleared.strayed }
+  const refreshed = judge(await film(() => graph.load({ refresh: true })), spots, pose)
+  const { strayed } = judge(await film(() => search.clearSearch()), before, pose)
+  return { refreshed, strayed }
 }
 
 /** Refreshes while everything is still on its way to new places. */
 async function refreshUnfinished() {
   await open('unfinished')
-  await pause(TWEEN_MS)
+  await still()
   holdEnds = true
   sliders.set('linkDistance', 2)
   await until('the last step', () => heldEnds.length > 0)
-  await pause(TWEEN_MS)
+  await still()
   const midway = places()
   const pose = camera()
   version = 'after'
@@ -461,12 +474,12 @@ async function refreshUnfinished() {
   const frames = await filmed(graph, async () => {
     void graph.load({ refresh: true })
     await until('the graph', () => graph.data.value !== old)
-    await pause(TWEEN_MS)
+    await still()
   })
   releaseEnds()
   await calm()
   const first = frames.find(({ at }) => at.size > midway.size)
-  return { strayed: judge([first], midway).strayed, kept: first.camera === pose, fixed: latest.fixed }
+  return { strayed: judge([first], midway, pose).strayed, kept: first.camera === pose, fixed: latest.fixed }
 }
 
 /** Chooses a table that the page knows, after a refresh that came while another was shown. */
@@ -479,7 +492,64 @@ async function tableInPlace() {
   void graph.load({ refresh: true })
   await calm()
   const frames = await film(() => graph.setGroup(here))
-  return { strayed: judge(frames, before).strayed, fits: [fits(frames[0]), fits(frames.at(-1))] }
+  return { strayed: judge(frames, before, camera()).strayed, fits: [fits(frames[0]), fits(frames.at(-1))] }
+}
+
+/** Loads the same graph from another source, and tells whether its first picture is fitted and has every node where the server put it. */
+async function changeSource(name) {
+  configureGraphApi({ baseUrl: `/${name}` })
+  const old = graph.data.value
+  const frames = await filmed(graph, async () => {
+    void graph.load()
+    await until('the graph', () => graph.data.value !== old)
+    await still()
+  })
+  const { nodes, shelf } = graph.data.value
+  const homes = new Map(nodes.map(({ id, hx, hy, hz }) => [id, [hx, hy, hz]]))
+  const first = frames.find((frame) => frame.shelf === shelf)
+  return { strayed: judge([first], homes, first.camera).strayed, fits: fits(first) }
+}
+
+/** Goes to another source with a view of its own, while everything is on its way to new places and while a search is shown. */
+async function otherSource() {
+  await open('ours')
+  holdEnds = true
+  sliders.set('linkDistance', 2)
+  await until('the last step', () => heldEnds.length > 0)
+  look({ target: [40, -30, 0], zoom: 1.5 })
+  await still()
+  const settling = await changeSource('theirs')
+
+  await open('ours-found')
+  search.query.value = 'x'
+  await until('the search', () => search.searchResult.value !== null)
+  await calm()
+  look({ target: [40, -30, 0], zoom: 1.5 })
+  await calm()
+  return { settling, searching: await changeSource('theirs-found') }
+}
+
+/** Closes the viewer while it counts down to the next new layout, and while it waits for the answer about one. */
+async function closeDuringWait() {
+  await open('wait')
+  unmount()
+  mount(GraphViewer)
+  await rest()
+  await graph.load({ newLayout: true })
+  const counting = graph.layoutWait.value
+  unmount()
+  const closed = graph.layoutWait.value
+  await pause(SECOND_MS)
+  const later = graph.layoutWait.value
+  mount(GraphViewer)
+  await rest()
+  holdReplies = 2
+  const asked = graph.load({ newLayout: true })
+  await until('the request', () => heldReplies.length > 0)
+  unmount()
+  releaseReplies()
+  await asked
+  return { counting, closed, later, refused: graph.layoutWait.value }
 }
 
 const SCENARIOS = {
@@ -490,6 +560,8 @@ const SCENARIOS = {
   searchInPlace,
   refreshUnfinished,
   tableInPlace,
+  otherSource,
+  closeDuringWait,
   switchMode,
   switchOnArrival,
   switchTwice,

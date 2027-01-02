@@ -18,7 +18,7 @@ const components = {
 const OPTIONS = {
   page: '/tests/pages/viewer.js',
   plugins: [components],
-  include: ['@deck.gl/core', '@deck.gl/layers', '@deck.gl/mesh-layers', '@luma.gl/engine', 'vue'],
+  include: ['@deck.gl/core', '@deck.gl/layers', '@deck.gl/mesh-layers', '@luma.gl/engine', '@nuvek/ui', 'vue'],
 }
 
 const STILL = { strayed: 0, cameras: 1, whole: true }
@@ -69,6 +69,12 @@ const CASES = {
   ],
   'a known table is in place and fitted from its first picture': [
     'tableInPlace', { strayed: 0, fits: [true, true] },
+  ],
+  'a graph of another source is shown fitted and in its own places, also during a settle or a search': [
+    'otherSource', { settling: { strayed: 0, fits: true }, searching: { strayed: 0, fits: true } },
+  ],
+  'the wait for a new layout ends when the viewer is closed, also when the refusal comes later': [
+    'closeDuringWait', { counting: 30, closed: 0, later: 0, refused: 0 },
   ],
 }
 

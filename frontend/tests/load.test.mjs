@@ -18,6 +18,7 @@ after(() => vite.close())
 const stored = new Map()
 let held = null
 let version = 'before'
+let refusal = { 'retry-after': '2' }
 
 /** A database whose reads wait while `held` is a list, in which they then leave the function that answers them. */
 const database = {
@@ -53,10 +54,10 @@ console.info = () => {}
 globalThis.window = {}
 globalThis.location = { origin: 'http://graph.test' }
 globalThis.indexedDB = { open }
-/** Answers with a stored reply of the server, or refuses a new layout. */
+/** Answers with a stored reply of the server, or refuses a new layout while there is a refusal. */
 globalThis.fetch = async (input) => {
-  if (new URL(input).searchParams.get('layout') === 'new') {
-    return new Response(null, { status: 429, headers: { 'retry-after': '2' } })
+  if (refusal && new URL(input).searchParams.get('layout') === 'new') {
+    return new Response(null, { status: 429, headers: refusal })
   }
   const dims = new URL(input).searchParams.get('dims')
   const body = await readFile(new URL(`data/steady-${dims}d-${version}.bin`, import.meta.url))
@@ -69,7 +70,7 @@ const { useViewMode } = await vite.ssrLoadModule('/src/composables/useViewMode.t
 const { DEFAULT_SETTINGS } = await vite.ssrLoadModule('/src/graph/settings.ts')
 const { forcesOf, planSettle, shelve } = await vite.ssrLoadModule('/src/graph/steady.ts')
 
-const { data, error, layoutWait, load, loading, stats } = useGraph()
+const { data, endWait, error, layoutWait, load, loading, stats } = useGraph()
 const mode = useViewMode()
 const forces = forcesOf(DEFAULT_SETTINGS[2])
 
@@ -120,6 +121,47 @@ test('a new layout that comes too soon keeps the graph and counts down the wait'
   assert.deepEqual([error.value, loading.value, stats.value, layoutWait.value], [null, false, counts, 2])
   await until('the next second', () => layoutWait.value === 1)
   await until('the end of the wait', () => layoutWait.value === 0)
+})
+
+test('the wait for a new layout is what the server asks for, within an hour', async () => {
+  const inHalfAMinute = new Date(Date.now() + 30_000).toUTCString()
+  const cases = [
+    [undefined, 10],
+    ['0', 0],
+    ['30', 30],
+    ['-5', 10],
+    ['1.5', 10],
+    ['soon', 10],
+    ['1e309', 10],
+    ['86400', 3600],
+    ['9'.repeat(400), 3600],
+    ['Sun, 06 Nov 1994 08:49:37 GMT', 0],
+    ['Fri, 31 Dec 9999 23:59:59 GMT', 3600],
+    ['Fri, 99 Dec 9999 99:59:59 GMT', 10],
+  ]
+  for (const [header, seconds] of cases) {
+    refusal = header === undefined ? {} : { 'retry-after': header }
+    await soon('the refusal', load({ newLayout: true }))
+    assert.equal(layoutWait.value, seconds, `for ${header?.slice(0, 40)}`)
+  }
+  refusal = { 'retry-after': inHalfAMinute }
+  await soon('the refusal', load({ newLayout: true }))
+  assert.ok(layoutWait.value > 20 && layoutWait.value <= 30, `waits ${layoutWait.value}`)
+  endWait()
+  assert.equal(layoutWait.value, 0)
+})
+
+test('the wait ends when a new layout succeeds, and not when a refresh does', async () => {
+  refusal = { 'retry-after': '30' }
+  await soon('the refusal', load({ newLayout: true }))
+  await soon('the refresh', load({ refresh: true }))
+  assert.ok(layoutWait.value > 20, `waits ${layoutWait.value}`)
+  refusal = null
+  await soon('the new layout', load({ newLayout: true }))
+  assert.equal(error.value, null)
+  assert.equal(layoutWait.value, 0)
+  await new Promise((resolve) => setTimeout(resolve, 1100))
+  assert.equal(layoutWait.value, 0)
 })
 
 test('a refresh that was left while it read the stored places changes nothing', async () => {

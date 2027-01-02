@@ -22,7 +22,7 @@ import type {
 const data = shallowRef<GraphData>(
   markRaw({ nodes: [], links: [], dimensions: dimensions.value, shelf: '' }),
 )
-let request: { dims: Dimensions; cancel: AbortController } | null = null
+let request: { dims: Dimensions; cancel: AbortController; counts: boolean } | null = null
 const loading = ref(false)
 const error = ref<string | null>(null)
 const hidden = ref<Set<string>>(new Set())
@@ -35,9 +35,20 @@ function nextTask(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve))
 }
 
-const SHORTEST_WAIT_S = 10
+const USUAL_WAIT_S = 10
+const LONGEST_WAIT_S = 3600
+const HTTP_DATE = /^[A-Z][a-z]+, .+ GMT$/
 const layoutWait = ref(0)
 let waitTimer: ReturnType<typeof setInterval> | undefined
+
+/** Returns the seconds that a `Retry-After` header asks for, as a number or a date, at most an hour; a missing or unusable one counts as ten. */
+function waitAskedBy(header: string | null): number {
+  const value = header?.trim() ?? ''
+  let seconds = NaN
+  if (/^\d+$/.test(value)) seconds = Number(value)
+  else if (HTTP_DATE.test(value)) seconds = Math.max(0, (Date.parse(value) - Date.now()) / 1000)
+  return Number.isNaN(seconds) ? USUAL_WAIT_S : Math.min(seconds, LONGEST_WAIT_S)
+}
 
 /** Counts down the seconds until the server takes the next request for a new layout. */
 function awaitLayout(seconds: number) {
@@ -49,6 +60,13 @@ function awaitLayout(seconds: number) {
   clearInterval(waitTimer)
   waitTimer = setInterval(count, 1000)
   count()
+}
+
+/** Ends the countdown, and keeps a request that is still on its way from starting one. */
+function endWait() {
+  clearInterval(waitTimer)
+  layoutWait.value = 0
+  if (request) request.counts = false
 }
 
 const GROUP_STORAGE_KEY = 'graph-viz.selected-group.v1'
@@ -220,7 +238,7 @@ export function useGraph() {
     const dims = dimensions.value
     if (request?.dims === dims) return
     request?.cancel.abort()
-    const mine = { dims, cancel: new AbortController() }
+    const mine = { dims, cancel: new AbortController(), counts: true }
     request = mine
     const wanted = () => request === mine && dims === dimensions.value
     loading.value = true
@@ -235,10 +253,11 @@ export function useGraph() {
       const res = await apiFetch('api/graph', params, { signal: mine.cancel.signal })
       if (!wanted()) return
       if (res.status === 429 && opts.newLayout) {
-        awaitLayout(Number(res.headers.get('retry-after')) || SHORTEST_WAIT_S)
+        if (mine.counts) awaitLayout(waitAskedBy(res.headers.get('retry-after')))
         return
       }
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      if (opts.newLayout) endWait()
       const body = await readGraph(res)
       if (!wanted()) return
       const t1 = performance.now()
@@ -392,6 +411,7 @@ export function useGraph() {
     loading,
     error,
     layoutWait,
+    endWait,
     perf,
     selectedGroup,
     availableGroups,

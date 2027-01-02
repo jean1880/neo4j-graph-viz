@@ -19,7 +19,7 @@ Deck.prototype.setProps = function (props) {
 }
 
 /** Returns the camera of a picture and where it has each node that it draws. */
-function frameOf({ views, viewState }, { props }, { nodes, dimensions }) {
+function frameOf({ views, viewState }, { props }, { nodes, dimensions, shelf }) {
   const { getPosition, getRadius, getScale } = props.data.attributes
   const at = new Map()
   for (let i = 0; i < props.data.length; i++) {
@@ -27,7 +27,7 @@ function frameOf({ views, viewState }, { props }, { nodes, dimensions }) {
     if (size > 0) at.set(nodes[i]?.id, [...getPosition.value.subarray(i * 3, i * 3 + 3)])
   }
   const whole = nodes.length === props.data.length && dimensions === (views instanceof OrbitView ? 3 : 2)
-  return { at, whole, dimensions, view: viewState, camera: poseOf(viewState) }
+  return { at, whole, dimensions, shelf, view: viewState, camera: poseOf(viewState) }
 }
 
 /** Returns the numbers that make up a camera. */
@@ -64,8 +64,8 @@ export async function filmed(graph, happen) {
   }
 }
 
-/** Returns how far pictures have drawn nodes from given places at most, how many cameras they had and whether each was of one piece. */
-export function judge(frames, places) {
+/** Returns how far pictures have drawn nodes from given places at most, how many cameras there were with the one from before them, and whether each was of one piece. */
+export function judge(frames, places, pose) {
   let strayed = 0
   for (const { at } of frames) {
     for (const [id, spot] of at) {
@@ -75,7 +75,7 @@ export function judge(frames, places) {
   }
   return {
     strayed,
-    cameras: new Set(frames.map(({ camera }) => camera)).size,
+    cameras: new Set([pose, ...frames.map(({ camera }) => camera)]).size,
     whole: frames.length > 0 && frames.every(({ whole }) => whole),
   }
 }

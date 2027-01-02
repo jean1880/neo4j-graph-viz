@@ -494,8 +494,9 @@ function arrangeTable(): boolean {
   return arrange(settlingGraph(), shownSettings.value, linkEnd);
 }
 
-/** How the user left a graph: the camera, what was shown with it, and where nodes were that no finished settle remembers. */
+/** How the user left a graph: its source, the camera, what was shown with it, and where nodes were that no finished settle remembers. */
 interface Visit {
+  shelf: string;
   view: ViewState;
   moved: boolean;
   group: string;
@@ -508,11 +509,12 @@ const visits = new Map<Dimensions, Visit>();
 const LEAST_KNOWN = 0.75;
 
 /** Remembers how a graph looked that is about to be replaced. */
-function leave({ nodes, dimensions: mode }: GraphData) {
+function leave({ nodes, dimensions: mode, shelf }: GraphData) {
   if (!buf || nodes.length === 0) return;
   const surviving = searchVisible.value;
   const loose = nodes.filter(({ id }) => (surviving ? surviving.has(id) : !settled));
   visits.set(mode, {
+    shelf,
     view: tween?.to ?? view.value,
     moved: userMovedCamera,
     group: selectedGroup.value,
@@ -539,10 +541,11 @@ function putBack(nodes: GraphNode[], { search, unfinished }: Visit): boolean {
 
 /** Shows the graph that has arrived: with known nodes and the camera where the user left them, or fitted when it is new to the page. */
 function arrive(sameMode: boolean) {
-  const { nodes, links, dimensions: mode } = data.value;
+  const { nodes, links, dimensions: mode, shelf } = data.value;
   const last = visits.get(mode);
   visits.delete(mode);
-  const back = last?.group === selectedGroup.value && last.search === searchResult.value ? last : null;
+  const sameView = last?.group === selectedGroup.value && last.search === searchResult.value;
+  const back = sameView && last.shelf === shelf ? last : null;
   const searching = searchResult.value !== null;
   const remembered = !searching && arrangeTable();
   const known = remembered || (back !== null && putBack(nodes, back));
