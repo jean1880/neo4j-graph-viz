@@ -3,8 +3,7 @@ use std::collections::{HashMap, HashSet};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use super::octree::OctTree;
-use super::quadtree::QuadTree;
+use super::tree::Tree;
 use super::{compute, compute_3d, spacing, Csr, LayoutOptions, Rng};
 
 const PLACED_LIMIT: f32 = 0.25;
@@ -36,32 +35,6 @@ pub struct Arranged {
     pub positions: Vec<[f32; 3]>,
     pub whole: bool,
     pub kept: Kept,
-}
-
-/// A tree that sums up the repulsion of all bodies on one place.
-trait Tree<const D: usize>: Sync {
-    fn grow(pos: &[[f32; D]]) -> Self;
-    fn push(&self, at: [f32; D], k2: f32, theta: f32, stack: &mut Vec<u32>) -> [f32; D];
-}
-
-impl Tree<2> for QuadTree {
-    fn grow(pos: &[[f32; 2]]) -> Self {
-        Self::build(pos)
-    }
-
-    fn push(&self, [x, y]: [f32; 2], k2: f32, theta: f32, stack: &mut Vec<u32>) -> [f32; 2] {
-        self.repulsion(x, y, k2, theta, stack)
-    }
-}
-
-impl Tree<3> for OctTree {
-    fn grow(pos: &[[f32; 3]]) -> Self {
-        Self::build(pos)
-    }
-
-    fn push(&self, [x, y, z]: [f32; 3], k2: f32, theta: f32, stack: &mut Vec<u32>) -> [f32; 3] {
-        self.repulsion(x, y, z, k2, theta, stack)
-    }
 }
 
 /// Lays the graph out, leaving the nodes of `previous` where they were unless too much has changed.
@@ -128,10 +101,10 @@ fn extend(
     }
 
     let positions = if dimensions == 3 {
-        place::<3, OctTree>(&known, edges, kept.spacing, opts)
+        place(&known, edges, kept.spacing, opts)
     } else {
         let known: Vec<_> = known.iter().map(|p| p.map(|[x, y, _]| [x, y])).collect();
-        flat(place::<2, QuadTree>(&known, edges, kept.spacing, opts))
+        flat(place(&known, edges, kept.spacing, opts))
     };
     if pull(&positions, edges) > PULL_LIMIT * kept.pull + kept.spacing {
         return None;
@@ -212,7 +185,7 @@ fn extent<const D: usize>(known: &[Option<[f32; D]>]) -> ([f32; D], f32) {
 }
 
 /// Finds places for the nodes without one and leaves the others untouched.
-fn place<const D: usize, T: Tree<D>>(
+fn place<const D: usize>(
     known: &[Option<[f32; D]>],
     edges: &[(u32, u32)],
     k: f32,
@@ -228,37 +201,35 @@ fn place<const D: usize, T: Tree<D>>(
     let farthest = rim + ROOM * k * (new.len() as f32).sqrt();
 
     let ticks = opts.iterations.min(PLACE_TICKS);
+    let mut tree = Tree::new();
     for tick in 0..ticks {
         let step = PLACE_STEP * k * (ticks - tick) as f32 / ticks as f32;
-        let tree = T::grow(&pos);
+        tree.grow(&pos);
         let moved: Vec<[f32; D]> = new
             .par_iter()
-            .map_init(
-                || Vec::with_capacity(64),
-                |stack, &i| {
-                    let at = pos[i];
-                    let mut force = tree.push(at, k * k, opts.theta, stack);
-                    for &j in csr.of(i) {
-                        let apart = minus(at, pos[j as usize]);
-                        let pull = length(apart) / k;
-                        for axis in 0..D {
-                            force[axis] -= apart[axis] * pull;
-                        }
-                    }
+            .map(|&i| {
+                let at = pos[i];
+                let mut force = tree.repulsion(at, k * k, opts.theta);
+                for &j in csr.of(i) {
+                    let apart = minus(at, pos[j as usize]);
+                    let pull = length(apart) / k;
                     for axis in 0..D {
-                        force[axis] -= at[axis] * opts.gravity * k;
+                        force[axis] -= apart[axis] * pull;
                     }
-                    let size = length(force);
-                    if size <= 1e-9 || !size.is_finite() {
-                        return at;
-                    }
-                    let share = size.min(step) / size;
-                    let next = std::array::from_fn(|axis| at[axis] + force[axis] * share);
-                    let out = minus(next, middle);
-                    let back = (farthest / length(out).max(1e-9)).min(1.0);
-                    std::array::from_fn(|axis| middle[axis] + out[axis] * back)
-                },
-            )
+                }
+                for axis in 0..D {
+                    force[axis] -= at[axis] * opts.gravity * k;
+                }
+                let size = length(force);
+                if size <= 1e-9 || !size.is_finite() {
+                    return at;
+                }
+                let share = size.min(step) / size;
+                let next = std::array::from_fn(|axis| at[axis] + force[axis] * share);
+                let out = minus(next, middle);
+                let back = (farthest / length(out).max(1e-9)).min(1.0);
+                std::array::from_fn(|axis| middle[axis] + out[axis] * back)
+            })
             .collect();
         for (&i, at) in new.iter().zip(moved) {
             pos[i] = at;

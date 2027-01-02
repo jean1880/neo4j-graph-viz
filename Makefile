@@ -79,6 +79,13 @@ bench:
 	GRAPH_COMPRESSION=0 NEO4J_VIZ_AUTH_MODE=off BIND=127.0.0.1 PORT=$(BENCH_PORT) \
 	./target/release/neo4j-graph-viz
 
+## bench-layout: time the server layout of a synthetic graph, without a server
+BENCH_ITERATIONS ?= 300
+BENCH_DIMS       ?= 2
+bench-layout:
+	cargo run --release --example layout -- \
+	  $(BENCH_NODES) $(BENCH_EDGES) $(BENCH_ITERATIONS) $(BENCH_DIMS)
+
 # --- container ------------------------------------------------------------------------------
 
 ## build: build the container image locally
@@ -153,5 +160,5 @@ push:
 clean: stop
 	-docker rmi $(IMAGE)
 
-.PHONY: help gate lint build run up login pull run-published wait smoke verify \
+.PHONY: help gate lint bench bench-layout build run up login pull run-published wait smoke verify \
         verify-published logs stop push clean

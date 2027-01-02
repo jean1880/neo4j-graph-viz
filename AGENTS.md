@@ -40,7 +40,7 @@ a deliberate move *away* from the obvious design:
 | `src/main.rs` | Service wiring: config from env, Neo4j connect, router, in-memory cache, bind |
 | `src/lib.rs` | `build_router`: auth-gated `/api/*`, health routes, JSON 404 fallback |
 | `src/graph/` | Bolt fetch, the `{nodes, links}` transform, the binary reply, CSR adjacency, shaping, and the benchmark fixture |
-| `src/layout/` | Force layout: Fruchterman–Reingold, rayon-parallel, deterministic. `quadtree` for 2D, `octree` for 3D, `steady` adds nodes to a kept layout, `store` keeps layouts in memory and in the optional file |
+| `src/layout/` | Force layout: Fruchterman–Reingold, deterministic, and the same bit for bit with any number of threads. `tree` is the Barnes–Hut tree (a quadtree in 2D, an octree in 3D), built on all cores, `steady` adds nodes to a kept layout, `store` keeps layouts in memory and in the optional file |
 | `src/search/` | Fuzzy + field-weighted scoring, then score-decay expansion over the graph |
 | `src/embed.rs` | Optional semantic tier (`SEARCH_EMBED_URL`); inert unless configured |
 | `frontend/src/composables/` | Singleton stores: `useGraph` (data/selection/hover), `useSearch`, `useViewMode` |
@@ -91,6 +91,7 @@ heading) and `VITE_DEFAULT_VIEW_MODE` (`2`/`3`).
 ```bash
 cp .env.example .env         # then fill in NEO4J_HOST / NEO4J_PASSWORD
 cargo run --release          # API on BIND:PORT (default per .env / main.rs)
+make bench-layout            # time the server layout alone
 make gate                    # fmt + clippy -D warnings + cargo test + frontend typecheck and tests
 make verify                  # build image, run it, smoke-test it, tear down
 make verify-published        # same, against the image CI actually published
