@@ -15,15 +15,21 @@ export interface Plan {
   anchors: Anchors | null
 }
 
+/** What a look into the database gave: a shelf, or for a read that took too long whether there is one after all. */
+export interface Found {
+  shelf: Shelf | null
+  late: Promise<boolean> | null
+}
+
+const NOTHING: Found = { shelf: null, late: null }
 const STRIDE = 6
-const LEAST_KNOWN = 0.5
+const MOST_NEW = 0.25
 const STORE = 'settled'
 const DATABASE = 'graph-viz.settled.v1'
 const PATIENCE_MS = 1000
 
 const shelves = new Map<string, Shelf>()
 const overdue = new Map<string, Promise<boolean>>()
-const begun = new WeakSet<GraphNode>()
 
 /** Names the forces that shaped a layout, so that positions from other forces are not mixed in. */
 export function forcesOf(settings: LayoutSettings): string {
@@ -48,10 +54,18 @@ function pick(shelf: Shelf, keep: (id: string, i: number) => boolean): Shelf {
   return { forces: shelf.forces, ids: slots.map((i) => shelf.ids[i]), numbers }
 }
 
-/** Opens the shelf called `name` for a graph that just arrived, and drops what no longer applies to it. */
-export async function openShelf(name: string, nodes: GraphNode[]): Promise<void> {
-  const stored = shelves.has(name) ? null : await readShelf(name)
-  const shelf = shelves.get(name) ?? stored
+/** Looks for the places an earlier page stored under `name`, without changing what this page remembers. */
+export async function findShelf(name: string): Promise<Found> {
+  return shelves.has(name) ? NOTHING : readShelf(name)
+}
+
+/** Opens the shelf called `name` for a graph that is about to be shown, and drops what no longer applies to it; what this page remembers goes before what was found. */
+export function openShelf(name: string, nodes: GraphNode[], found: Found): void {
+  if (!shelves.has(name)) {
+    if (found.late) overdue.set(name, found.late)
+    else overdue.delete(name)
+  }
+  const shelf = shelves.get(name) ?? found.shelf
   if (!shelf) return
   const byId = new Map(nodes.map((node) => [node.id, node]))
   shelves.set(
@@ -63,15 +77,11 @@ export async function openShelf(name: string, nodes: GraphNode[]): Promise<void>
   )
 }
 
-/** Returns where each node starts, and which of them stay because the user has seen them there; a graph that is mostly new on its first settle is laid out whole. */
+/** Returns where each node starts, and which of them stay because the user has seen them there; a graph of which more than a quarter is new is laid out whole. */
 export function planSettle({ nodes, dimensions, shelf: name }: GraphData, forces: string | null): Plan {
   const flat = dimensions === 2
   const positions = new Float32Array(nodes.length * 3)
   nodes.forEach(({ x, y, z = 0 }, i) => positions.set([x, y, flat ? 0 : z], i * 3))
-  if (forces === null) return { positions, anchors: null }
-
-  const arrived = !nodes.some((node) => begun.has(node))
-  for (const node of nodes) begun.add(node)
   const shelf = shelves.get(name)
   if (!shelf || shelf.forces !== forces) return { positions, anchors: null }
 
@@ -90,12 +100,7 @@ export function planSettle({ nodes, dimensions, shelf: name }: GraphData, forces
     const at = slot * STRIDE + 3
     places.set(shelf.numbers.subarray(at, at + 3), i * 3)
   })
-  if (arrived && known < LEAST_KNOWN * nodes.length) {
-    const ids = new Set(nodes.map((node) => node.id))
-    shelves.set(name, pick(shelf, (id) => !ids.has(id)))
-    known = 0
-  }
-  if (known === 0) return { positions, anchors: null }
+  if (nodes.length - known > MOST_NEW * nodes.length) return { positions, anchors: null }
   return { positions: places, anchors: { fixed, homes } }
 }
 
@@ -144,14 +149,13 @@ function isShelf(value: unknown): value is Shelf {
   )
 }
 
-/** Reads a shelf that an earlier page stored; gives up rather than hold up the graph, and then protects what is stored. */
-async function readShelf(name: string): Promise<Shelf | null> {
+/** Reads a shelf that an earlier page stored, and gives up rather than hold up the graph. */
+async function readShelf(name: string): Promise<Found> {
   const reading = fetchShelf(name)
   const late = new Promise<'late'>((resolve) => setTimeout(() => resolve('late'), PATIENCE_MS))
   const found = await Promise.race([late, reading])
-  if (found !== 'late') return found
-  overdue.set(name, reading.then((shelf) => shelf !== null))
-  return null
+  if (found !== 'late') return { shelf: found, late: null }
+  return { shelf: null, late: reading.then((shelf) => shelf !== null) }
 }
 
 /** Reads a shelf from the database, or returns null when there is no usable one. */

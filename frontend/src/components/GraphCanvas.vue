@@ -385,6 +385,12 @@ function fitToVisible({ animate = true } = {}) {
   animateTo(target);
 }
 
+/** Moves the camera to what is drawn now: a search keeps its zoom, and a camera the user has moved stays where it is. */
+function followGraph() {
+  if (searchResult.value) centreOnVisible();
+  else if (!userMovedCamera) fitToVisible();
+}
+
 // --- simulation --------------------------------------------------------------------------------
 let tickCount = 0;
 
@@ -440,25 +446,24 @@ const sim = createSimulation(
       // over half a second it reads as the camera following the graph, and the viewer keeps track
       // of where everything went. A camera the user has already taken hold of is left alone.
       //
-      // A search only recentres, never re-zooms: it has already changed what is on screen, and
-      // changing the scale on top of that is one change too many.
-      if (searchResult.value) centreOnVisible();
-      else if (!userMovedCamera) fitToVisible();
+      followGraph();
       render();
     },
   },
   linkEnd,
 );
 
+const NO_TYPES: ReadonlySet<string> = new Set();
+
 /** Tells whether the graph on screen belongs to the chosen mode, and not to the one left while its successor loads. */
 function inMode(): boolean {
   return data.value.dimensions === dimensions.value;
 }
 
-/** Settles the nodes that are drawn, unless their graph is about to be replaced by one for the other mode. */
+/** Settles the chosen table or the search result with its hidden types, unless a graph for the other mode is on its way. */
 function settle() {
   if (!buf || !inMode()) return;
-  const state = drawState();
+  const state = { ...drawState(), hidden: NO_TYPES };
   const activeNodes = state.nodes.filter((n) => isDrawn(state, n));
   const active = new Set(activeNodes.map((n) => n.id));
   const activeLinks = data.value.links.filter(
@@ -637,7 +642,7 @@ watch([focusId, selectedId, hoveredId, term], restyleAndRender);
 
 watch(hidden, () => {
   restyleAndRender();
-  settle();
+  followGraph();
 });
 
 // Switching the active table group: stop the previous force pass, recompute buffer styling,

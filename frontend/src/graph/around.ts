@@ -13,6 +13,7 @@ export interface Forces {
 }
 
 const KEEP_SPEED = 0.6
+const COMPARED_AT_ONCE = 1_000_000
 
 /** Returns the middle of the chosen nodes and their root mean square distance from it. */
 function spreadOf(positions: Float32Array, chosen: number[]): { middle: number[]; size: number } {
@@ -128,7 +129,7 @@ class Cells {
   }
 }
 
-/** Moves the free nodes to where there is room among the fixed ones, one tick at a time; yields after each. */
+/** Moves the free nodes to where there is room among the fixed ones; yields after each tick and, in crowded graphs, several times during one. */
 export function* settleAround(
   positions: Float32Array,
   radii: Float32Array,
@@ -146,12 +147,19 @@ export function* settleAround(
   const speed = new Float32Array(positions.length)
   const still = new Cells(positions, reach, marked(fixed, 1))
   const push = [0, 0, 0]
+  let compared = 0
   for (const alpha of alphas) {
     const moving = new Cells(positions, reach, free)
     for (const i of free) {
+      if (compared > COMPARED_AT_ONCE) {
+        compared = 0
+        yield
+      }
+      compared += neighbours[i].length
       const at = i * 3
       push.fill(0)
       for (const cell of [...still.around(i, dimensions), ...moving.around(i, dimensions)]) {
+        compared += cell.length + 1
         for (const j of cell) {
           if (j === i) continue
           const dx = positions[j * 3] - positions[at]

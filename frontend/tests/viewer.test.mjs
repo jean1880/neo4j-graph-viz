@@ -4,7 +4,6 @@ import { transformWithOxc } from 'vite'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import { findBrowser, runJobs } from './browser.mjs'
 
-/** Compiles the components, whose templates are part of their scripts here and whose styles are left out. */
 const components = {
   name: 'components',
   async transform(source, id) {
@@ -31,8 +30,12 @@ const CASES = {
   ],
   'a late reply for a mode that was left again is not shown': ['switchTwice', { moved: 0, flat: true, dimensions: 2 }],
   'known nodes stay when the mode changes during a settle': ['switchDuringSettle', { moved: 0, fixed: 1000 }],
-  'known nodes stay when types are hidden and shown, also during a settle': [
-    'hideDuringSettle', { hidden: 0, shown: 0, again: 0, loose: 0, later: 0, nodes: 1010 },
+  'hiding and showing types starts no settle and moves nothing, also during one': [
+    'hideDuringSettle', { started: 0, hidden: 0, shown: 0, later: 0, fixed: 1010 },
+  ],
+  'a type that is hidden from the start settles with the others': ['showLater', { nodes: 1000, started: 0, moved: 0 }],
+  'known nodes stay when another table is chosen, also during a settle': [
+    'chooseTables', { fresh: [505, 0], back: [505, 500], first: 0, again: [505, 505], second: 0 },
   ],
   'known nodes stay when the graph is refreshed during a settle': [
     'refreshDuringSettle', { moved: 0, fixed: 1000, nodes: 1010 },

@@ -18,6 +18,7 @@ const realFetch = window.fetch.bind(window)
 const RealWorker = window.Worker
 
 let version = 'before'
+let twoTables = false
 let holdReplies = null
 let holdEnds = false
 let heldReplies = []
@@ -53,7 +54,17 @@ window.fetch = async (input, init) => {
   const reply = await realFetch(`/tests/data/steady-${dims}d-${version}.bin`)
   if (dims === String(holdReplies)) await new Promise((resolve) => heldReplies.push(resolve))
   init?.signal?.throwIfAborted()
-  return reply
+  return twoTables ? splitReply(await reply.arrayBuffer()) : reply
+}
+
+/** Divides the nodes of a reply over two tables, named after the types of the first two nodes. */
+function splitReply(buffer) {
+  const words = new Uint32Array(buffer)
+  const [nodes, , axes] = words.subarray(4)
+  const labels = 12 + nodes * (axes + 1)
+  for (let i = 0; i < nodes; i++) words[labels + nodes + i] = words[labels + (i % 2)]
+  words[3] = words.reduce((hash, word, i) => (i === 3 ? hash : Math.imul(hash ^ word, 0x01000193)), 0x811c9dc5)
+  return new Response(buffer, { headers: { 'content-type': 'application/octet-stream' } })
 }
 
 /** Passes messages on to the real worker, notes every start and keeps back results when told to. */
@@ -101,7 +112,7 @@ function places() {
 
 /** Returns the farthest that a node which is drawn now has moved from a place in an earlier picture. */
 function moved(before) {
-  const ways = graph.data.value.nodes
+  const ways = graph.activeNodes.value
     .filter((node) => before.has(node.id) && graph.visible(node))
     .map((node) => Math.hypot(...[node.x, node.y, node.z].map((at, axis) => at - before.get(node.id)[axis])))
   return ways.length > 0 ? Math.max(...ways) : NaN
@@ -136,7 +147,7 @@ function unmount() {
 }
 
 /** Opens a canvas with a past of its own, lets the first graph settle and returns where its nodes ended up. */
-async function open(name) {
+async function open(name, { hide, split = false } = {}) {
   releaseReplies()
   releaseEnds()
   unmount()
@@ -144,7 +155,9 @@ async function open(name) {
   version = 'before'
   mode.set(2)
   sliders.reset()
+  twoTables = split
   graph.showAllLabels()
+  if (hide) graph.toggleLabel(hide)
   search.clearSearch()
   configureGraphApi({ baseUrl: `/${name}` })
   latest = null
@@ -232,28 +245,54 @@ async function switchDuringSettle() {
   return { moved: moved(before), fixed: latest.fixed }
 }
 
-/** Hides a type while new nodes settle, shows it again and hides another one when all is at rest. */
+/** Hides and shows types while new nodes settle and when all is at rest, and refreshes after that. */
 async function hideDuringSettle() {
   const before = await open('hide')
   await interrupt()
+  starts = []
   graph.toggleLabel('Service')
-  await pause(100)
+  await pause(300)
   releaseEnds()
   await rest()
-  const found = { hidden: moved(before) }
+  const hidden = moved(before)
   graph.toggleLabel('Service')
+  graph.soloLabel('Host')
   await rest()
-  found.shown = moved(before)
-  graph.toggleLabel('Host')
+  graph.showAllLabels()
   await rest()
-  graph.toggleLabel('Host')
-  await rest()
-  found.again = moved(before)
-  found.loose = starts.filter(({ fixed }) => fixed === 0).length
+  const found = { started: starts.length, hidden, shown: moved(before) }
   const now = places()
   void graph.load({ refresh: true })
   await rest()
-  return { ...found, later: moved(now), nodes: now.size }
+  return { ...found, later: moved(now), fixed: latest.fixed }
+}
+
+/** Shows a type that was hidden when the first graph came. */
+async function showLater() {
+  const before = await open('later', { hide: 'Service' })
+  const { nodes } = latest
+  graph.toggleLabel('Service')
+  await rest()
+  return { nodes, started: starts.length, moved: moved(before) }
+}
+
+/** Chooses another table while new nodes settle, and then each of the two again. */
+async function chooseTables() {
+  const first = await open('tables', { split: true })
+  const [here, there] = graph.availableGroups.value
+  await interrupt()
+  graph.setGroup(there)
+  await nextTick()
+  releaseEnds()
+  await rest()
+  const second = places()
+  const found = { fresh: [latest.nodes, latest.fixed] }
+  graph.setGroup(here)
+  await rest()
+  Object.assign(found, { back: [latest.nodes, latest.fixed], first: moved(first) })
+  graph.setGroup(there)
+  await rest()
+  return { ...found, again: [latest.nodes, latest.fixed], second: moved(second) }
 }
 
 /** Refreshes while new nodes settle. */
@@ -316,6 +355,8 @@ const SCENARIOS = {
   switchTwice,
   switchDuringSettle,
   hideDuringSettle,
+  showLater,
+  chooseTables,
   refreshDuringSettle,
   searchDuringSettle,
   comeBack,

@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::{to_bytes, Body};
 use axum::http::{header, Request, StatusCode};
@@ -10,7 +11,7 @@ use axum::Router;
 use neo4j_graph_viz::build_router;
 use neo4j_graph_viz::embed::EmbedOptions;
 use neo4j_graph_viz::graph::{encode, fixture, FetchOptions, GraphData, GraphLink, GraphNode};
-use neo4j_graph_viz::layout::{Kept, LayoutOptions, Layouts, SEED_STEP};
+use neo4j_graph_viz::layout::{rest_after, Kept, LayoutOptions, Layouts, SEED_STEP};
 use neo4j_graph_viz::search::SearchOptions;
 use neo4j_graph_viz::state::{AppState, Source};
 use nuvek_auth::{AuthConfig, Authenticator};
@@ -21,6 +22,7 @@ use tower::ServiceExt;
 
 const MOVE_LIMIT: f32 = 0.001;
 const NEAR_LIMIT: f32 = 2.0;
+const PATIENCE: Duration = Duration::from_secs(120);
 
 /// Returns options that lay a small graph out quickly.
 fn quick() -> LayoutOptions {
@@ -403,16 +405,21 @@ fn server_of(source: Source, file: Option<PathBuf>) -> (Router, Arc<AppState>) {
     (app, state)
 }
 
+/// Waits for something that has to happen soon, or fails the test.
+async fn soon<T>(wanted: impl Future<Output = T>) -> T {
+    tokio::time::timeout(PATIENCE, wanted).await.unwrap()
+}
+
 /// Asks the server for the graph and returns the status, the seconds to wait and the reply.
 async fn ask(app: &Router, query: &str) -> (StatusCode, Option<u64>, Vec<u8>) {
     let request = Request::get(format!("/api/graph?format=binary{query}"))
         .body(Body::empty())
         .unwrap();
-    let reply = app.clone().oneshot(request).await.unwrap();
+    let reply = soon(app.clone().oneshot(request)).await.unwrap();
     let wait = reply.headers().get(header::RETRY_AFTER);
     let wait = wait.map(|v| v.to_str().unwrap().parse().unwrap());
     let status = reply.status();
-    let body = to_bytes(reply.into_body(), usize::MAX).await.unwrap();
+    let body = soon(to_bytes(reply.into_body(), usize::MAX)).await.unwrap();
     (status, wait, body.to_vec())
 }
 
@@ -437,11 +444,13 @@ async fn a_refresh_and_a_restart_keep_the_picture() {
 async fn a_new_layout_is_shared_and_then_has_to_wait() {
     let (app, _) = server(500, None);
     let (_, _, before) = ask(&app, "").await;
+    let asked = Instant::now();
     let (one, two, three) = tokio::join!(
         ask(&app, "&layout=new"),
         ask(&app, "&layout=new"),
         ask(&app, "&layout=new"),
     );
+    let longest = rest_after(asked.elapsed()).as_secs() + 1;
     assert_eq!(one.0, StatusCode::OK);
     assert!(one.2 != before);
     assert!(one == two && two == three);
@@ -449,12 +458,27 @@ async fn a_new_layout_is_shared_and_then_has_to_wait() {
     for query in ["&layout=new", "&layout=new&dims=3"] {
         let (status, wait, _) = ask(&app, query).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-        assert!(wait.is_some_and(|s| (1..=11).contains(&s)), "{wait:?}");
+        assert!(
+            wait.is_some_and(|s| (1..=longest).contains(&s)),
+            "{wait:?} {longest}"
+        );
     }
     let (status, _, after) = ask(&app, "").await;
     assert_eq!(status, StatusCode::OK);
     assert!(after == one.2);
     assert_eq!(ask(&app, "&layout=other").await.0, StatusCode::BAD_REQUEST);
+}
+
+#[test]
+fn a_slow_new_layout_earns_a_longer_rest() {
+    for (took, rest) in [(0, 10), (2, 10), (3, 15), (60, 300)] {
+        let [took, rest] = [took, rest].map(Duration::from_secs);
+        assert_eq!(rest_after(took), rest);
+        let mut layouts = Layouts::open(None, quick());
+        layouts.start_rest(2, took);
+        let left = layouts.rest().unwrap();
+        assert!(left <= rest && left > rest - Duration::from_secs(5));
+    }
 }
 
 #[tokio::test]
@@ -467,7 +491,7 @@ async fn a_caller_who_leaves_does_not_free_the_way_for_a_second_layout() {
     let (status, _, after) = ask(&app, "&layout=new").await;
     assert_eq!(status, StatusCode::OK);
     assert!(after != before && after == ask(&app, "").await.2);
-    let seed = state.layouts.lock().await.get(2).unwrap().seed;
+    let seed = soon(state.layouts.lock()).await.get(2).unwrap().seed;
     assert_eq!(seed, quick().seed + SEED_STEP);
 }
 
@@ -515,7 +539,7 @@ async fn refusing_database() -> (String, Arc<AtomicUsize>) {
 #[tokio::test]
 async fn a_failed_new_layout_is_shared_with_those_who_waited_but_not_with_later_callers() {
     let (address, queries) = refusing_database().await;
-    let graph = neo4rs::Graph::new(address, "", "").await.unwrap();
+    let graph = soon(neo4rs::Graph::new(address, "", "")).await.unwrap();
     let (app, _) = server_of(Source::Neo4j(graph), None);
 
     let replies = tokio::join!(

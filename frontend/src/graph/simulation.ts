@@ -67,22 +67,28 @@ export function createSimulation(
   worker.onmessage = (e: MessageEvent<WorkerMessage>) => {
     const { type, run, positions } = e.data
     if (!active || run !== current) return
-    const { graph, forces } = active
-    const { nodes } = graph
+    if (type === 'end') return finish(active, positions)
+    place(active.graph, positions)
+    cb.onTick()
+  }
+
+  /** Puts the nodes of a graph where a settle has them. */
+  function place({ nodes }: GraphData, positions: Float32Array) {
     const n = Math.min(nodes.length, positions.length / 3)
     for (let i = 0; i < n; i++) {
       nodes[i].x = positions[i * 3]
       nodes[i].y = positions[i * 3 + 1]
       nodes[i].z = positions[i * 3 + 2]
     }
-    if (type === 'end') {
-      running = false
-      active = null
-      if (forces !== null) shelve(graph, forces)
-      cb.onEnd()
-    } else {
-      cb.onTick()
-    }
+  }
+
+  /** Ends a settle with its last positions, and remembers them. */
+  function finish({ graph, forces }: Run, positions: Float32Array) {
+    running = false
+    active = null
+    place(graph, positions)
+    if (forces !== null) shelve(graph, forces)
+    cb.onEnd()
   }
 
   function stop() {
@@ -100,7 +106,11 @@ export function createSimulation(
   ) {
     const { nodes, links, dimensions } = graph
     stop()
-    if (nodes.length < 2) return
+    if (nodes.length === 0) return
+    const searching = searchVisible.value !== null
+    const forces = searching ? null : forcesOf(settings)
+    const { positions, anchors } = planSettle(graph, forces)
+    if (nodes.length === 1) return finish({ graph, forces }, positions)
 
     const index = new Map<string, number>()
     const radii = new Float32Array(nodes.length)
@@ -110,9 +120,6 @@ export function createSimulation(
       // Snapshotted here rather than read live in the worker: see the note on the collide force.
       radii[i] = node.rw * 1.1
     }
-    const searching = searchVisible.value !== null
-    const forces = searching ? null : forcesOf(settings)
-    const { positions, anchors } = planSettle(graph, forces)
 
     // Index pairs, so no string crosses the boundary and the worker needs no id map.
     const pairs = new Int32Array(links.length * 2)

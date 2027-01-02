@@ -1,4 +1,5 @@
 import { GpuLayout } from '/src/graph/gpu/gpuLayout.ts'
+import { soon } from '/tests/deadline.js'
 
 const ALPHA = 0.35
 const DECAY = 0.6
@@ -317,7 +318,7 @@ async function supersede(gpu) {
     }
   })
   const old = gpu.run([ALPHA, ALPHA, ALPHA, ALPHA]).finally(() => (ended = true))
-  await submitted
+  await soon('the first step', submitted)
   const before = { steps, ended }
   delete queue.submit
   gpu.load(makeGraph(500, false))
@@ -615,7 +616,7 @@ async function work(_, { nodes, added, spoiled, stop, goodResults, linked, dimen
   const worker = new Worker('/tests/pages/worker.js', { type: 'module' })
   const waiting = new Map()
   const sent = []
-  const next = (type) => new Promise((resolve) => waiting.set(type, resolve))
+  const next = (type) => soon(`the worker's ${type}`, new Promise((resolve) => waiting.set(type, resolve)))
   worker.onmessage = ({ data }) => {
     if (data.positions) sent.push(data)
     waiting.get(data.type)?.(data)
@@ -678,17 +679,18 @@ async function steady(_, { nodes, added, dimensions }) {
     Array.from({ length: count * 3 }, (_, e) => ({ source: `${e % count}`, target: `${graph.links[e * 2 + 1] % nodes}` }))
   const whole = (loaded) => ({ nodes: loaded, links: links(loaded.length), dimensions, shelf })
   const settle = async (loaded) => {
-    await page.openShelf(shelf, loaded)
-    await new Promise((resolve) => {
+    page.openShelf(shelf, loaded, await soon('the stored places', page.findShelf(shelf)))
+    const settled = new Promise((resolve) => {
       const simulation = createSimulation({ onTick() {}, onEnd: resolve }, (end) => end)
       simulation.start(whole(loaded), graph.dist)
     })
+    await soon('a settle', settled)
     return loaded
   }
   const before = await settle(load(nodes))
   await new Promise((resolve) => setTimeout(resolve, 200))
   const fresh = load(nodes + added)
-  await later.openShelf(shelf, fresh)
+  later.openShelf(shelf, fresh, await soon('the stored places', later.findShelf(shelf)))
   const plan = later.planSettle(whole(fresh), later.forcesOf(DEFAULT_SETTINGS[dimensions]))
   const after = await settle(load(nodes + added))
   const farthest = (at) => Math.max(...before.map(({ x, y, z }, i) => Math.hypot(...[x, y, z].map((c, axis) => c - at(i)[axis]))))

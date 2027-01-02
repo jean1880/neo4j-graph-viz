@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { after, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createServer } from 'vite'
+import { soon } from './deadline.js'
 
 const MOVE_LIMIT = 0.001
 const NEAR_LIMIT = 2
@@ -69,7 +70,8 @@ const { buildBuffers } = await vite.ssrLoadModule('/src/graph/buffers.ts')
 const { DEFAULT_SETTINGS } = await vite.ssrLoadModule('/src/graph/settings.ts')
 const { createSimulation } = await vite.ssrLoadModule('/src/graph/simulation.ts')
 const { useSearch } = await vite.ssrLoadModule('/src/composables/useSearch.ts')
-const { openShelf } = await vite.ssrLoadModule('/src/graph/steady.ts')
+const { findShelf, openShelf } = await vite.ssrLoadModule('/src/graph/steady.ts')
+const { settleAround } = await vite.ssrLoadModule('/src/graph/around.ts')
 
 const linkEnd = (end) => (typeof end === 'object' ? end.id : end)
 
@@ -82,17 +84,18 @@ async function load(name, dimensions, shelf, change = (graph) => graph) {
     node.z ??= 0
     Object.assign(node, { hx: node.x, hy: node.y, hz: node.z })
   }
-  await openShelf(shelf, nodes)
+  openShelf(shelf, nodes, await soon('the stored places', findShelf(shelf)))
   const { baseEdgeScale } = buildBuffers(nodes, links, linkEnd, dimensions, 1)
   return { nodes, links, dimensions, shelf, dist: baseEdgeScale }
 }
 
 /** Settles a graph from where its nodes are and returns the positions by id. */
 async function settle({ dist, ...graph }, settings = DEFAULT_SETTINGS[graph.dimensions]) {
-  await new Promise((resolve) => {
+  const settled = new Promise((resolve) => {
     const simulation = createSimulation({ onTick() {}, onEnd: resolve }, linkEnd)
     simulation.start(graph, dist, settings)
   })
+  await soon('a settle', settled)
   return new Map(graph.nodes.map(({ id, x, y, z }) => [id, [x, y, z]]))
 }
 
@@ -164,11 +167,12 @@ for (const dimensions of [2, 3]) {
     const { nodes } = graph
     const places = () => new Map(nodes.map(({ id, x, y, z }) => [id, [x, y, z]]))
     const shown = []
-    await new Promise((resolve) => {
+    const settled = new Promise((resolve) => {
       const simulation = createSimulation({ onTick: () => shown.push(places()), onEnd: resolve }, linkEnd)
       simulation.start(graph, dist)
       assert.equal(shown.length, 1)
     })
+    await soon('a settle', settled)
     assert.equal(shown.length, 1)
     assert.equal(moved(before, shown[0]), 0)
     const fresh = nodes.filter(({ id }) => !before.has(id))
@@ -272,21 +276,36 @@ test('the arrangement of a search result is not remembered', async () => {
   assert.equal(moved(before, await settle(graph)), 0)
 })
 
-test('a graph that is mostly new is laid out whole, also when that is interrupted', async () => {
-  const few = (graph) => ({ ...graph, nodes: graph.nodes.slice(0, 400), links: [] })
-  await settle(few(await load('before', 2, 'mostly new')))
-  const graph = await load('before', 2, 'mostly new')
-  interrupt(graph)
-  assert.equal(kept(), 0)
-  await settle(graph)
-  assert.equal(kept(), 0)
+test('a graph is laid out whole when more than a quarter is new, also after an interruption', async () => {
+  for (const [known, pinned] of [[749, 0], [750, 750]]) {
+    const name = `${known} known`
+    const graph = await load('before', 2, name)
+    await settle({ ...graph, nodes: graph.nodes.slice(0, known) })
+    interrupt(graph)
+    assert.equal(kept(), pinned)
+    await settle(graph)
+    assert.equal(kept(), pinned)
+  }
 })
 
-test('nodes that were hidden during the first settle find room among the others, however many they are', async () => {
-  const graph = await load('before', 2, 'hidden at first')
-  const before = await settle({ ...graph, nodes: graph.nodes.slice(0, 400) })
-  const now = await settle(graph)
-  assert.deepEqual([kept(), moved(before, now)], [400, 0])
+test('a known node that is alone goes back to its place', async () => {
+  const before = await settle(await load('before', 2, 'alone'))
+  const now = await settle(await load('before', 2, 'alone', ({ nodes }) => ({ nodes: nodes.slice(7, 8), links: [] })))
+  const [[id, place]] = now
+  assert.deepEqual(place, before.get(id))
+})
+
+test('a crowded settle can be stopped during a tick', () => {
+  const count = 3000
+  const positions = Float32Array.from({ length: count * 3 }, (_, k) => (k % 3 === 2 ? 0 : (k * 7919) % 101))
+  const from = positions.slice()
+  const forces = { charge: -50, linkDist: 200, linkStrength: 0.3, reach: 300 }
+  const none = new Int32Array(0)
+  const steps = settleAround(positions, new Float32Array(count).fill(1), none, new Uint8Array(count), 2, forces, [0.35])
+  let pauses = 0
+  while (!steps.next().done && positions.every((at, k) => at === from[k])) pauses++
+  assert.ok(pauses > 1, `${pauses}`)
+  assert.ok(positions.some((at, k) => at !== from[k]))
 })
 
 test('a stored past does not replace what settled while it was read', async () => {

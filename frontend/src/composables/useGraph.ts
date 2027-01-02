@@ -1,7 +1,7 @@
 import { computed, markRaw, ref, shallowRef, watch } from 'vue'
 import { apiFetch, apiUrl } from '../api'
 import { decodeGraph, readGraph } from '../graph/binary'
-import { openShelf } from '../graph/steady'
+import { findShelf, openShelf } from '../graph/steady'
 import { searchVisible } from './useSearch'
 import { dimensions, type Dimensions } from './useViewMode'
 import type {
@@ -201,6 +201,7 @@ export function useGraph() {
     request?.cancel.abort()
     const mine = { dims, cancel: new AbortController() }
     request = mine
+    const wanted = () => request === mine && dims === dimensions.value
     loading.value = true
     error.value = null
     try {
@@ -211,11 +212,13 @@ export function useGraph() {
       if (opts.refresh) params.refresh = '1'
       if (opts.newLayout) params.layout = 'new'
       const res = await apiFetch('api/graph', params, { signal: mine.cancel.signal })
+      if (!wanted()) return
       if (res.status === 429) {
         throw new Error(`the last new layout is too recent, try again in ${res.headers.get('retry-after') ?? 'a few'} s`)
       }
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const body = await readGraph(res)
+      if (!wanted()) return
       const t1 = performance.now()
       const parsed = decodeGraph(body)
       const t2 = performance.now()
@@ -234,8 +237,9 @@ export function useGraph() {
         n.hz = n.z
       }
       const shelf = apiUrl('api/graph', { dims: params.dims })
-      await openShelf(shelf, nodes)
-      if (request !== mine || dims !== dimensions.value) return
+      const found = await findShelf(shelf)
+      if (!wanted()) return
+      openShelf(shelf, nodes, found)
       const t3 = performance.now()
 
       data.value = markRaw({ nodes, links: parsed.links, dimensions: dims, shelf })

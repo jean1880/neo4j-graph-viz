@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createServer as createVite } from 'vite'
+import { soon } from './deadline.js'
 
 const LIMIT_MS = 900_000
 const BROWSERS = ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser']
@@ -61,7 +62,7 @@ export async function runJobs(browser, jobs, { page, plugins = [], include = [] 
     }
     vite.middlewares(req, res)
   })
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  await soon('the test server', new Promise((resolve) => server.listen(0, '127.0.0.1', resolve)))
   const env = { ...process.env }
   delete env.DISPLAY
   delete env.WAYLAND_DISPLAY
@@ -82,13 +83,11 @@ export async function runJobs(browser, jobs, { page, plugins = [], include = [] 
   const closed = new Promise((resolve) => child.once('close', resolve))
   child.once('error', settle.reject)
   closed.then(() => settle.reject(new Error('the browser closed early')))
-  const timer = setTimeout(() => settle.reject(new Error('the page did not answer')), LIMIT_MS)
   try {
-    return await posted
+    return await soon('the answer of the page', posted, LIMIT_MS)
   } finally {
-    clearTimeout(timer)
     child.kill()
-    await closed
+    await soon('the browser to close', closed).catch(() => child.kill('SIGKILL'))
     server.closeAllConnections()
     server.close()
     await vite.close()

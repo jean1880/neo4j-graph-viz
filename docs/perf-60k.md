@@ -311,7 +311,7 @@ trap: the settle expands the layout several times over and amplifies any differe
 Placing 1% at 60 000 nodes takes the server 0.6 s instead of 4 s.
 
 **The page settles new nodes on the CPU**, in the worker, with or without a graphics card. Only a graph
-without known nodes goes to the card, as does a whole new layout. Time until the last position, for the
+of which more than a quarter is new goes to the card, as does a whole new layout. Time until the last position, for the
 worker alone on the desktop's CPU, medians of three (at 1 000 000 one run):
 
 | Added | 2D | 3D |
@@ -340,12 +340,18 @@ The steps come at least 50 ms apart, or 10 ms for every 1 000 nodes where that i
 every position back into its node objects and draws everything again: about 0.9 s at 1 000 000 nodes. Sending
 each tick blocked the page there for 86 of 108 s. Now it is 10 of 87 s, a stall of about a second in every ten.
 
-**What starts a settle again:** hiding or showing types, another table, the end of a search, a refresh and a
-change between 2D and 3D. Known nodes stay through all of them, also when new ones were still settling; those
-start again from their neighbours. Nodes that were hidden while the others settled for the first time count as
-new when they are shown. Only a force slider and a whole new layout move everything. A result is remembered
-under the mode and the forces it was settled with, and nothing settles while the graph of the other mode is on
-its way.
+**What starts a settle again:** another table, a search and its end, a refresh, a change between 2D and 3D,
+and a force slider. Hiding, showing or isolating types does not: a settle always takes the whole table, hidden
+types included, so a hidden type leaves its space empty and comes back where it was. Another table settles by
+itself. Known nodes stay through a restart, also when new ones were still settling; those start again from
+their neighbours. Only a force slider and a whole new layout move everything, and a search arranges what it
+finds for as long as it lasts. A result is remembered under the mode and the forces it was settled with, and
+nothing settles while the graph of the other mode is on its way.
+
+**The page's own limit:** when more than a quarter of a table is new to the page, the whole table is laid out on
+the card, known nodes included. It is the server's limit for the whole graph, and it bounds the work on the CPU.
+Where many new nodes crowd together a tick still takes long, so the worker looks for a stop several times
+during one, at least every million comparisons or so.
 
 **Reading the remembered places** of 1 000 000 nodes takes 92 to 215 ms, and of 60 000 nodes 6 to 13 ms. The
 page waits a second for them at most. Places that took longer are never overwritten.

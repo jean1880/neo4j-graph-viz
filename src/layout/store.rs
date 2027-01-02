@@ -29,6 +29,11 @@ struct Versioned {
     version: u32,
 }
 
+/// Returns how long the rest is after a requested layout that took this long.
+pub fn rest_after(took: Duration) -> Duration {
+    (took * REST_FACTOR).max(MIN_REST)
+}
+
 /// The last layout for each number of dimensions, and when the next new one may be asked for.
 pub struct Layouts {
     file: Option<PathBuf>,
@@ -88,7 +93,7 @@ impl Layouts {
     pub fn start_rest(&mut self, dimensions: u8, took: Duration) {
         let now = Instant::now();
         self.renewed.insert(dimensions, now);
-        self.rested = now.checked_add((took * REST_FACTOR).max(MIN_REST));
+        self.rested = now.checked_add(rest_after(took));
     }
 
     /// Tells whether a requested layout was finished after `asked`.

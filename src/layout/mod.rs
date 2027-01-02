@@ -127,7 +127,7 @@ mod steady;
 mod store;
 
 pub use steady::{arrange, Arranged, Kept, Spot};
-pub use store::Layouts;
+pub use store::{rest_after, Layouts};
 
 use octree::OctTree;
 use quadtree::QuadTree;
